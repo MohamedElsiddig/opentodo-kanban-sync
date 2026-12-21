@@ -1,8 +1,10 @@
 # opentodo-kanban-sync
 
-Hermes plugin that two-way syncs Hermes kanban cards with the OpenTodo board
-**Agents → Kanban** (workspace `Agents`, project `Kanban`, project
-`9fd31f49-0763-40b2-8cf0-dc5a08e30692`).
+Hermes plugin that two-way syncs Hermes kanban cards with an OpenTodo board
+(**workspace → project**, both configurable; the default project name is
+`Kanban`). Set `mcp_url` and `workspace` for your OpenTodo server — the plugin
+ships with empty defaults and stays a logged no-op until both are configured
+(see [Install and configure](AGENTS.md)).
 
 Hermes kanban stays the source of truth and the history view (every completion
 stays on the board) and wins conflicts. Forward sync reads the board DB
@@ -14,7 +16,7 @@ a Hermes core edit.
 ## Directions
 
 ```
-Hermes kanban card  --(forward mirror)-->  OpenTodo task (Agents -> Kanban)
+Hermes kanban card  --(forward mirror)-->  OpenTodo task (workspace -> Kanban)
   create / one-time bootstrap backfill / move section / comments /
   block reason / completion summary / content edits (title, description,
   priority, assignee) / optional complete_on_done
@@ -65,9 +67,9 @@ OpenTodo task  --(reverse sync)-->  Hermes kanban card
 4. **Create** — every non-archived card gets an OpenTodo task in `Kanban`
    with the card title, a plain-text 800-char body excerpt redacted for
    secrets plus `Hermes card <task_id>`, the mapped priority, and the assignee
-   mapped from the Hermes profile (`default→Jarvis, alfred→Alfred, scout→Scout,
-   scribe→Scribe, tutor→Tutor`; unmapped profiles stay unassigned with a
-   one-time comment).
+   mapped from the Hermes profile via `assignee_map` (no mapping ships in the
+   defaults — e.g. `{"default": "MyAgent", "agent_a": "AgentA"}`; unmapped
+   profiles stay unassigned with a one-time comment).
 5. **Sections** — seven configurable sections (`section_triage`,
    `section_todo`, `section_ready`, `section_in_progress`, `section_blocked`,
    `section_review`, `section_done`) ordered by `section_order` (default
@@ -132,8 +134,8 @@ Reverse mapping is the inverse: `1→3`, `2→2`, `3→1`, `4→0`.
   with a `ValueError` the plugin retries with `initial_status="running"`, which
   yields status `ready` when the card has no parents — the card lands `ready`
   without spawning a worker at creation. The reverse assignee map comes from
-  `assignee_map`, matched case-insensitively (`Jarvis→default`,
-  `Alfred→alfred`, `Scout→scout`, `Scribe→scribe`, `Tutor→tutor`). Unassigned
+  `assignee_map`, matched case-insensitively (`MyAgent→default`,
+  `AgentA→agent_a` for the example map above). Unassigned
   tasks wait. Tasks mirrored from Hermes (description footer `Hermes card
   <id>`) are skipped. Created entries have `origin: "opentodo"`; failures back
   off in `ot_tasks`.
@@ -277,6 +279,16 @@ while its Hermes card is not `done`, with result
 
 ## Config (plugin.yaml / config.defaults.json)
 
+Two keys are **required** and have no built-in default; until both are set the
+tick logs one "config incomplete" warning and does nothing:
+
+- `mcp_url` — your OpenTodo MCP endpoint, e.g. `https://opentodo.example.com/mcp`.
+- `workspace` — the OpenTodo workspace that holds the mirror board.
+
+`assignee_map` defaults to `{}` (no personal names baked in); set it to map
+your Hermes profile names to OpenTodo project member names. Step-by-step
+install commands live in [AGENTS.md](AGENTS.md).
+
 All keys (the full schema in `plugin.yaml` and `config.defaults.json`):
 
 - Connection / mirror: `enabled`, `mcp_url`, `token_env` (default
@@ -300,15 +312,16 @@ No secrets in config — only the env var name.
 ## Manual run
 
 ```bash
-python3 ~/.hermes/plugins/opentodo-kanban-sync/sync.py reconcile
-python3 ~/.hermes/plugins/opentodo-kanban-sync/sync.py reconcile --task t_abc
-python3 ~/.hermes/plugins/opentodo-kanban-sync/sync.py status
+cd <plugin-dir>   # the directory holding sync.py, e.g. ~/.hermes/plugins/opentodo-kanban-sync
+python3 sync.py reconcile
+python3 sync.py reconcile --task t_abc
+python3 sync.py status
 ```
 
 ## Tests
 
 ```bash
-cd ~/.hermes/plugins/opentodo-kanban-sync && uv run --with pytest pytest -q
+cd <plugin-dir> && uv run --with pytest pytest -q
 ```
 
 Fake MCP transport + temp SQLite board + stub completion hook; covers forward

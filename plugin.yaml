@@ -3,20 +3,21 @@ label: OpenTodo Kanban Mirror
 kind: standalone
 version: 0.4.0
 description: >
-  Two-way sync between the Hermes kanban board and OpenTodo's Agents workspace
-  board (project Kanban). Hermes -> OpenTodo mirrors every card (with a one-time
-  bootstrap backfill): creates an OpenTodo task per card assigned to the agent
-  account of the card's assignee, moves it across the seven configurable
-  sections (Triage / Todo / Ready / In Progress / Blocked / Review / Done,
-  creating missing project sections when allowed), mirrors comments, block
-  reasons and completion summaries, edits title/description/priority/assignee
-  via update_tasks, and mirrors priorities. OpenTodo -> Hermes creates Hermes
-  cards for assigned open OpenTodo tasks, applies OpenTodo-only edits and
-  assignees via a three-way merge, posts OpenTodo comments to Hermes, completes
-  the matching Hermes card when the task is ticked done, reopens a Hermes card
-  that was reverse-completed when its OpenTodo task is unticked, and backfills
-  completed OpenTodo tasks once. Hermes kanban stays the source of truth and
-  wins conflicts; it remains the history view.
+  Two-way sync between the Hermes kanban board and an OpenTodo workspace board
+  (project name configurable, default Kanban). Hermes -> OpenTodo mirrors every
+  card (with a one-time bootstrap backfill): creates an OpenTodo task per card
+  assigned to the agent account of the card's assignee, moves it across the
+  seven configurable sections (Triage / Todo / Ready / In Progress / Blocked /
+  Review / Done, creating missing project sections when allowed), mirrors
+  comments, block reasons and completion summaries, edits
+  title/description/priority/assignee via update_tasks, and mirrors priorities.
+  OpenTodo -> Hermes creates Hermes cards for assigned open OpenTodo tasks,
+  applies OpenTodo-only edits and assignees via a three-way merge, posts
+  OpenTodo comments to Hermes, completes the matching Hermes card when the task
+  is ticked done, reopens a Hermes card that was reverse-completed when its
+  OpenTodo task is unticked, and backfills completed OpenTodo tasks once.
+  Hermes kanban stays the source of truth and wins conflicts; it remains the
+  history view.
 author: MohamedElsiddig
 requires_hermes: ">=0.23.0"
 provides_hooks:
@@ -33,9 +34,9 @@ config_schema:
     description: Turn the mirror on or off without disabling the plugin.
   mcp_url:
     type: str
-    default: "https://todo.internal/mcp"
+    default: ""
     label: OpenTodo MCP URL
-    description: JSON-RPC endpoint of the OpenTodo MCP server.
+    description: JSON-RPC endpoint of the OpenTodo MCP server (required), e.g. https://opentodo.example.com/mcp.
   token_env:
     type: str
     default: "MCP_OPENTODO_API_KEY"
@@ -43,9 +44,9 @@ config_schema:
     description: Name of the env var (in ~/.hermes/.env or the process env) holding the OpenTodo MCP token. Never put the token itself in config.
   workspace:
     type: str
-    default: "Agents"
+    default: ""
     label: Workspace
-    description: OpenTodo workspace holding the mirror board.
+    description: OpenTodo workspace holding the mirror board (required).
   project_name:
     type: str
     default: "Kanban"
@@ -100,7 +101,7 @@ config_schema:
     type: dict
     default: {}
     label: Profile to OpenTodo assignee map
-    description: 'Hermes kanban assignee profile name → OpenTodo project member name, e.g. {"default": "Jarvis", "alfred": "Alfred"}. Reverse mapping (OpenTodo member → Hermes profile) is derived from this map, case-insensitive.'
+    description: 'Hermes kanban assignee profile name → OpenTodo project member name, e.g. {"default": "MyAgent", "researcher": "Researcher"}. Reverse mapping (OpenTodo member → Hermes profile) is derived from this map, case-insensitive.'
   board:
     type: str
     default: "default"

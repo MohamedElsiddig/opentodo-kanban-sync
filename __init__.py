@@ -1,7 +1,7 @@
 """Hermes plugin: opentodo-kanban-sync.
 
-Registers kanban observer hooks that mirror Hermes kanban cards into the
-OpenTodo Agents workspace board. All work happens in ``sync.py``; every hook
+Registers kanban observer hooks that mirror Hermes kanban cards into an
+OpenTodo workspace board. All work happens in ``sync.py``; every hook
 is a no-op when disabled or when the OpenTodo token is missing, and nothing
 ever raises back into Hermes kanban code.
 """

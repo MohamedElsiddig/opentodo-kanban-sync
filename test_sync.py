@@ -18,14 +18,14 @@ if str(PLUGIN_DIR) not in sys.path:
 
 import sync  # noqa: E402
 
-PROJECT_ID = "9fd31f49-0763-40b2-8cf0-dc5a08e30692"
+PROJECT_ID = "1a2b3c4d-0001-4000-8000-000000000001"
 TRIAGE_ID = "0e6b1f2a-1111-4a11-8a11-111111111111"
-TODO_ID = "79ffb24c-3075-45d8-a928-32cad9032a95"
+TODO_ID = "1a2b3c4d-0002-4000-8000-000000000002"
 READY_ID = "5d8a7c3e-2222-4b22-8b22-222222222222"
-IN_PROGRESS_ID = "930fab4c-b1c4-4e03-85c8-714b0fccf00e"
+IN_PROGRESS_ID = "1a2b3c4d-0003-4000-8000-000000000003"
 BLOCKED_ID = "6f9b8d4f-3333-4c33-8c33-333333333333"
 REVIEW_ID = "7a0c9e5a-4444-4d44-8d44-444444444444"
-DONE_ID = "83dccedf-d9cd-4894-a730-4d32c857082a"
+DONE_ID = "1a2b3c4d-0004-4000-8000-000000000004"
 TOKEN = "test-token-0123456789abcdef"
 
 DEFAULT_SECTION_IDS = {
@@ -418,7 +418,7 @@ def add_task(
     title: str = "Card",
     *,
     status: str = "todo",
-    assignee: str = "alfred",
+    assignee: str = "agent_a",
     body: str = "Do the thing",
     result: str = "",
     priority: int = 0,
@@ -495,7 +495,8 @@ def add_event(db: Path, task_id: str, kind: str, payload: dict) -> None:
 def make_cfg(tmp_path: Path, **overrides) -> dict:
     cfg = {
         "enabled": True,
-        "workspace": "Agents",
+        "mcp_url": "https://opentodo.example.com/mcp",
+        "workspace": "MyWorkspace",
         "project_name": "Kanban",
         "project_id": "",
         "section_triage": "Triage",
@@ -515,11 +516,11 @@ def make_cfg(tmp_path: Path, **overrides) -> dict:
             "Done",
         ],
         "assignee_map": {
-            "default": "Jarvis",
-            "alfred": "Alfred",
-            "scout": "Scout",
-            "scribe": "Scribe",
-            "tutor": "Tutor",
+            "default": "MyAgent",
+            "agent_a": "AgentA",
+            "agent_b": "AgentB",
+            "agent_c": "AgentC",
+            "agent_d": "AgentD",
         },
         "board": "default",
         "state_file": str(tmp_path / "state.json"),
@@ -829,7 +830,7 @@ def seed_ot_task(
     *,
     description: str = "OT description",
     section_id: str = READY_ID,
-    assignee: str | None = "Jarvis",
+    assignee: str | None = "MyAgent",
     priority: int = 4,
     completed: bool = False,
     completed_at: str | None = None,
@@ -854,7 +855,7 @@ def seed_mapped_card(
     monkeypatch,
     *,
     status: str = "ready",
-    assignee: str = "alfred",
+    assignee: str = "agent_a",
     title: str = "Card title",
     body: str = "Card body",
     priority: int = 0,
@@ -880,7 +881,7 @@ def seed_mapped_card(
 
 def seed_reverse_completed(tmp_path: Path, monkeypatch):
     db = make_db(tmp_path)
-    add_task(db, "t_abc", "Card to finish", status="ready", assignee="alfred")
+    add_task(db, "t_abc", "Card to finish", status="ready", assignee="agent_a")
     mcp = FakeMcp()
     api = install_kanban_api(monkeypatch, db)
     completer = FakeCompleter(db)
@@ -918,7 +919,11 @@ def install_reopen_plugin(monkeypatch, db: Path):
 def test_create_new_card(tmp_path):
     db = make_db(tmp_path)
     add_task(
-        db, "t_abc", "Fix the widget", assignee="alfred", body="Body text " + "x" * 1000
+        db,
+        "t_abc",
+        "Fix the widget",
+        assignee="agent_a",
+        body="Body text " + "x" * 1000,
     )
     mcp = FakeMcp()
     summary = run_sync(tmp_path, mcp, db)
@@ -929,7 +934,7 @@ def test_create_new_card(tmp_path):
     assert item["project_id"] == PROJECT_ID
     assert item["section_id"] == TODO_ID
     assert item["title"] == "Fix the widget"
-    assert item["assignee"] == "Alfred"
+    assert item["assignee"] == "AgentA"
     assert "Hermes card t_abc" in item["description"]
     assert len(item["description"]) < 1100
     assert creates[0]["client_request_id"] == "hermes-kanban-default-t_abc"
@@ -1005,17 +1010,17 @@ def test_comment_dedupe_and_mirror(tmp_path):
     mcp = FakeMcp()
     run_sync(tmp_path, mcp, db)
     ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
-    add_comment(db, "t_abc", "alfred", "Progress: half way")
+    add_comment(db, "t_abc", "agent_a", "Progress: half way")
     run_sync(tmp_path, mcp, db)
     run_sync(tmp_path, mcp, db)
-    mirrored = [c for c in mcp.comments_for(ot_id) if c.startswith("**alfred**")]
-    assert mirrored == ["**alfred**: Progress: half way"]
+    mirrored = [c for c in mcp.comments_for(ot_id) if c.startswith("**agent_a**")]
+    assert mirrored == ["**agent_a**: Progress: half way"]
     # duplicate deterministic comment id is treated as already mirrored, not an error
-    add_comment(db, "t_abc", "alfred", "Second note")
+    add_comment(db, "t_abc", "agent_a", "Second note")
     run_sync(tmp_path, mcp, db)
     run_sync(tmp_path, mcp, db)
-    mirrored = [c for c in mcp.comments_for(ot_id) if c.startswith("**alfred**")]
-    assert mirrored == ["**alfred**: Progress: half way", "**alfred**: Second note"]
+    mirrored = [c for c in mcp.comments_for(ot_id) if c.startswith("**agent_a**")]
+    assert mirrored == ["**agent_a**: Progress: half way", "**agent_a**: Second note"]
     assert load_state(tmp_path)["tasks"]["default:t_abc"]["pending"] is False
 
 
@@ -1055,6 +1060,34 @@ def test_missing_token_is_noop(tmp_path):
     )
 
 
+def test_unconfigured_mcp_url_or_workspace_is_a_logged_noop(tmp_path):
+    defaults = sync.load_defaults()
+    assert defaults["mcp_url"] == ""
+    assert defaults["workspace"] == ""
+    assert sync.DEFAULT_ASSIGNEE_MAP == {}
+    assert defaults["assignee_map"] == {}
+    for key in ("mcp_url", "workspace"):
+        case_dir = tmp_path / key
+        case_dir.mkdir()
+        db = make_db(case_dir)
+        add_task(db, "t_abc")
+        mcp = FakeMcp()
+        for _ in range(2):
+            summary = run_sync(case_dir, mcp, db, token=TOKEN, cfg_overrides={key: ""})
+            assert mcp.calls == []
+            assert summary["errors"] == []
+            state = load_state(case_dir)
+            assert state.get("tasks", {}) == {}
+        log = (case_dir / "sync.log").read_text("utf-8")
+        lines = [line for line in log.splitlines() if "config incomplete" in line]
+        assert len(lines) == 1, log
+        assert key in lines[0]
+        assert (
+            f"hermes config set plugins.entries.opentodo-kanban-sync.settings.{key}"
+            in lines[0]
+        )
+
+
 def test_mcp_error_keeps_pending_and_retries(tmp_path):
     db = make_db(tmp_path)
     add_task(db, "t_abc")
@@ -1079,7 +1112,7 @@ def test_comment_failure_retries_without_duplicate_task(tmp_path):
     mcp = FakeMcp()
     run_sync(tmp_path, mcp, db)
     ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
-    add_comment(db, "t_abc", "alfred", "note that fails once")
+    add_comment(db, "t_abc", "agent_a", "note that fails once")
     mcp.fail_tools["add_comment"] = sync.McpError("HTTP 502", code=502)
     run_sync(tmp_path, mcp, db)
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
@@ -1087,13 +1120,13 @@ def test_comment_failure_retries_without_duplicate_task(tmp_path):
     assert entry["last_comment_id"] == 0
     run_sync(tmp_path, mcp, db)
     assert len(mcp.tool_calls("create_tasks")) == 1
-    assert mcp.comments_for(ot_id) == ["**alfred**: note that fails once"]
+    assert mcp.comments_for(ot_id) == ["**agent_a**: note that fails once"]
     assert load_state(tmp_path)["tasks"]["default:t_abc"]["pending"] is False
 
 
 def test_unmapped_profile(tmp_path):
     db = make_db(tmp_path)
-    add_task(db, "t_abc", assignee="donna")
+    add_task(db, "t_abc", assignee="guest")
     mcp = FakeMcp()
     run_sync(tmp_path, mcp, db)
     item = mcp.tool_calls("create_tasks")[0]["items"][0]
@@ -1104,12 +1137,12 @@ def test_unmapped_profile(tmp_path):
     # forward sync triggered by a real card change posts the profile note once
     set_status(db, "t_abc", "running")
     run_sync(tmp_path, mcp, db)
-    unmapped = [c for c in mcp.comments_for(ot_id) if c.startswith("Profile: donna")]
+    unmapped = [c for c in mcp.comments_for(ot_id) if c.startswith("Profile: guest")]
     assert len(unmapped) == 1
     assert "unassigned" in unmapped[0]
     run_sync(tmp_path, mcp, db)
     assert (
-        len([c for c in mcp.comments_for(ot_id) if c.startswith("Profile: donna")]) == 1
+        len([c for c in mcp.comments_for(ot_id) if c.startswith("Profile: guest")]) == 1
     )
 
 
@@ -1176,7 +1209,7 @@ def test_secrets_redacted_from_description(tmp_path):
 
 def test_ot_completion_completes_hermes_card_once(tmp_path):
     db = make_db(tmp_path)
-    add_task(db, "t_abc", "Card to finish", status="ready", assignee="alfred")
+    add_task(db, "t_abc", "Card to finish", status="ready", assignee="agent_a")
     mcp = FakeMcp()
     completer = FakeCompleter(db)
     run_sync(tmp_path, mcp, db, complete_card=completer)
@@ -1439,10 +1472,10 @@ def test_absent_error_classification():
     for scoped in (
         "section Todo not found",
         "project Kanban not found",
-        "assignee Alfred not found",
-        "member Alfred not found",
+        "assignee AgentA not found",
+        "member AgentA not found",
         "comment 42 not found",
-        "workspace Agents not found",
+        "workspace MyWorkspace not found",
     ):
         scoped_exc = sync.McpError(
             scoped,
@@ -1456,7 +1489,7 @@ def test_absent_error_classification():
             "section Todo not found", code="not_found", payload={"error": "not_found"}
         ),
         sync.McpError(
-            "assignee Alfred not found",
+            "assignee AgentA not found",
             code="not_found",
             payload={"error": "not_found"},
         ),
@@ -1604,7 +1637,7 @@ def test_gone_entry_not_recreated_until_hermes_card_changes(tmp_path):
     assert len(mcp.calls) == calls_before
 
     # the Hermes card itself changes (new comment) -> mirror is rebuilt fresh
-    add_comment(db, "t_abc", "alfred", "Still working on it")
+    add_comment(db, "t_abc", "agent_a", "Still working on it")
     summary = run_sync(tmp_path, mcp, db)
     assert summary["created"] == 1
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
@@ -1618,7 +1651,7 @@ def test_gone_entry_not_recreated_until_hermes_card_changes(tmp_path):
         == "hermes-kanban-default-t_abc-r1"
     )
     assert mcp.section_name(new_ot) == "In Progress"
-    assert "**alfred**: Still working on it" in mcp.comments_for(new_ot)
+    assert "**agent_a**: Still working on it" in mcp.comments_for(new_ot)
 
 
 # --------------------------------------------------------------------------
@@ -1754,7 +1787,7 @@ def test_pacing_stops_after_write_tokens_refill(tmp_path, monkeypatch):
     summary = run_sync(tmp_path, mcp, db)
     assert summary["created"] == 3
     for tid in ("t1", "t2", "t3"):
-        add_comment(db, tid, "alfred", f"note {tid}")
+        add_comment(db, tid, "agent_a", f"note {tid}")
     overrides = {"write_calls_per_minute": 2}
     summary = run_sync(tmp_path, mcp, db, cfg_overrides=overrides)
     assert summary["paced"] == 1
@@ -1784,7 +1817,7 @@ def test_daily_item_limit_stops_writes(tmp_path, monkeypatch):
     monkeypatch.setattr(sync.time, "time", lambda: clock[0])
     run_sync(tmp_path, mcp, db)
     for tid in ("t1", "t2", "t3"):
-        add_comment(db, tid, "alfred", f"note {tid}")
+        add_comment(db, tid, "agent_a", f"note {tid}")
     state = load_state(tmp_path)
     state["meta"]["pacer"]["day_items"] = 0
     (tmp_path / "state.json").write_text(json.dumps(state), "utf-8")
@@ -1815,8 +1848,8 @@ def test_backoff_orders_due_cards_caps_and_clears(tmp_path, monkeypatch):
     run_sync(tmp_path, mcp, db)
     ot_a = load_state(tmp_path)["tasks"]["default:a"]["ot_id"]
     ot_b = load_state(tmp_path)["tasks"]["default:b"]["ot_id"]
-    add_comment(db, "a", "alfred", "A note")
-    add_comment(db, "b", "alfred", "B note")
+    add_comment(db, "a", "agent_a", "A note")
+    add_comment(db, "b", "agent_a", "B note")
     overrides = {
         "retry_backoff_seconds": 15,
         "retry_backoff_max_seconds": 900,
@@ -1835,7 +1868,7 @@ def test_backoff_orders_due_cards_caps_and_clears(tmp_path, monkeypatch):
     summary = run_sync(tmp_path, mcp, db, cfg_overrides=overrides)
     assert summary["commented"] == 1
     assert load_state(tmp_path)["tasks"]["default:a"]["attempts"] == 1
-    assert "**alfred**: B note" in mcp.comments_for(ot_b)
+    assert "**agent_a**: B note" in mcp.comments_for(ot_b)
     assert not any("A note" in body for body in mcp.comments_for(ot_a))
 
     # repeated failures grow exponentially and cap at retry_backoff_max_seconds
@@ -1861,7 +1894,7 @@ def test_backoff_orders_due_cards_caps_and_clears(tmp_path, monkeypatch):
     assert "attempts" not in entry_a
     assert "next_retry_at" not in entry_a
     assert "last_error" not in entry_a
-    assert "**alfred**: A note" in mcp.comments_for(ot_a)
+    assert "**agent_a**: A note" in mcp.comments_for(ot_a)
 
 
 # --------------------------------------------------------------------------
@@ -2120,11 +2153,11 @@ def test_absent_error_task_scoped_accepts_and_rejects_matrix():
         assert sync.is_absent_error(exc, "ot-1") is False, exc
     for msg in (
         "section Todo not found",
-        "assignee Alfred not found",
+        "assignee AgentA not found",
         "project Kanban not found",
-        "member Alfred not found",
+        "member AgentA not found",
         "comment 42 not found",
-        "workspace Agents not found",
+        "workspace MyWorkspace not found",
         "label urgent not found",
         "column Done not found",
     ):
@@ -2273,7 +2306,7 @@ def test_daily_limit_resets_on_new_day(tmp_path, monkeypatch):
     clock = [1_800_000_000.0]
     monkeypatch.setattr(sync.time, "time", lambda: clock[0])
     run_sync(tmp_path, mcp, db)
-    add_comment(db, "t_abc", "alfred", "Next day note")
+    add_comment(db, "t_abc", "agent_a", "Next day note")
     state = load_state(tmp_path)
     day_before = state["meta"]["pacer"]["day"]
     state["meta"]["pacer"]["day_items"] = 1000
@@ -2384,21 +2417,21 @@ def test_add_comment_one_call_per_new_comment(tmp_path):
     mcp = FakeMcp()
     run_sync(tmp_path, mcp, db)
     ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
-    add_comment(db, "t_abc", "alfred", "First new note")
-    add_comment(db, "t_abc", "scout", "Second new note")
+    add_comment(db, "t_abc", "agent_a", "First new note")
+    add_comment(db, "t_abc", "agent_b", "Second new note")
     summary = run_sync(tmp_path, mcp, db)
     calls = mcp.tool_calls("add_comment")
     assert len(calls) == 2
     assert all(set(c) == {"task_id", "body", "id"} for c in calls)
     assert [c["body"] for c in calls] == [
-        "**alfred**: First new note",
-        "**scout**: Second new note",
+        "**agent_a**: First new note",
+        "**agent_b**: Second new note",
     ]
     assert all(c["task_id"] == ot_id for c in calls)
     assert summary["commented"] == 2
     assert mcp.comments_for(ot_id) == [
-        "**alfred**: First new note",
-        "**scout**: Second new note",
+        "**agent_a**: First new note",
+        "**agent_b**: Second new note",
     ]
 
 
@@ -2510,7 +2543,7 @@ def test_long_board_recreate_preserves_r_suffix(tmp_path):
     set_status(db, "t_abc", "running")
     run()
     assert load_state(tmp_path)["tasks"][f"{board}:t_abc"]["gone"] is True
-    add_comment(db, "t_abc", "alfred", "Still working on it")
+    add_comment(db, "t_abc", "agent_a", "Still working on it")
     run()
     creates = mcp.tool_calls("create_tasks")
     assert creates[-1]["client_request_id"].endswith("-r1")
@@ -2582,7 +2615,7 @@ def test_claimed_hook_does_not_complete_other_card(tmp_path, monkeypatch):
     mcp.tasks[ot_b]["completed"] = True
     mcp.tasks[ot_b]["completed_at"] = "2026-12-21T13:05:00Z"
     before_b = json.loads(json.dumps(state["tasks"]["default:B"]))
-    add_comment(db, "A", "alfred", "A note")
+    add_comment(db, "A", "agent_a", "A note")
     mcp.calls.clear()
     sync.handle_claimed(board="default", task_id="A")
     assert complete_calls == []
@@ -3719,7 +3752,7 @@ def test_redaction_covers_project_adoption_move_comment_auth_paths(tmp_path):
     run_sync(tmp_path, mcp, db)  # retry succeeds
 
     # comment error
-    add_comment(db, "t_abc", "alfred", "New note")
+    add_comment(db, "t_abc", "agent_a", "New note")
     mcp.fail_tools["add_comment"] = sync.McpError(secret_msg, code=503)
     summary = run_sync(tmp_path, mcp, db)
     assert summary["pending"] == 1
@@ -4083,7 +4116,7 @@ def test_auth_error_mid_sync_leaves_entry_not_pending_and_warns_once(tmp_path):
     mcp = FakeMcp()
     summary = run_sync(tmp_path, mcp, db)
     assert summary["created"] == 1
-    add_comment(db, "t_abc", "alfred", "New note")
+    add_comment(db, "t_abc", "agent_a", "New note")
     mcp.fail_tools["add_comment"] = sync.McpError("HTTP 401", code=401, auth=True)
 
     summary = run_sync(tmp_path, mcp, db)
@@ -4351,6 +4384,11 @@ def test_normalize_config_section_order_and_names_validation():
     assert out["section_order"] == sync.DEFAULT_SECTION_ORDER
 
 
+def test_normalize_config_accepts_empty_assignee_map():
+    assert sync.normalize_config({})["assignee_map"] == {}
+    assert sync.normalize_config({"assignee_map": {}})["assignee_map"] == {}
+
+
 def test_state_migration_v040_sections_once(tmp_path):
     db = make_db(tmp_path)
     add_task(db, "t1", "T1", status="todo")
@@ -4363,7 +4401,7 @@ def test_state_migration_v040_sections_once(tmp_path):
         "project": {
             "id": PROJECT_ID,
             "name": "Kanban",
-            "workspace": "Agents",
+            "workspace": "MyWorkspace",
             "workspace_id": "ws-1",
             "sections": {
                 "To do": TODO_ID,
@@ -4655,7 +4693,7 @@ def test_missing_project_with_create_project_then_sections(tmp_path):
     assert summary["errors"] == []
     assert summary["section_missing"] == 0
     assert mcp.tool_calls("create_project") == [
-        {"workspace": "Agents", "name": "Kanban"}
+        {"workspace": "MyWorkspace", "name": "Kanban"}
     ]
     section_calls = mcp.tool_calls("create_sections")
     assert len(section_calls) == 1
@@ -4976,15 +5014,15 @@ BOOTSTRAP_PRIORITY = {
     "archived": 0,
 }
 BOOTSTRAP_ASSIGNEE = {
-    "triage": "alfred",
+    "triage": "agent_a",
     "todo": "default",
-    "ready": "scout",
-    "scheduled": "scribe",
-    "running": "tutor",
-    "blocked": "alfred",
-    "review": "scout",
-    "done": "alfred",
-    "archived": "donna",
+    "ready": "agent_b",
+    "scheduled": "agent_c",
+    "running": "agent_d",
+    "blocked": "agent_a",
+    "review": "agent_b",
+    "done": "agent_a",
+    "archived": "guest",
 }
 
 
@@ -5005,7 +5043,7 @@ def _seed_bootstrap_board(db: Path) -> None:
 def test_bootstrap_helper_mixed_statuses_fields_and_no_comments(tmp_path):
     db = make_db(tmp_path)
     _seed_bootstrap_board(db)
-    add_comment(db, "c_todo", "alfred", "existing hermes note")
+    add_comment(db, "c_todo", "agent_a", "existing hermes note")
     add_event(db, "c_blocked", "blocked", {"reason": "waiting on credentials"})
     mcp = FakeMcp()
     engine, state, ok = bootstrap_only(tmp_path, mcp, db)
@@ -5310,7 +5348,7 @@ def test_bootstrap_skips_adoptable_card_and_completes_bootstrap(tmp_path):
         "project_id": PROJECT_ID,
         "section_id": TODO_ID,
         "completed": False,
-        "assignee": "Alfred",
+        "assignee": "AgentA",
         "priority": 4,
     }
     summary = run_sync(tmp_path, mcp, db)
@@ -5393,7 +5431,7 @@ def test_forward_create_sends_priority_and_records_snapshots(tmp_path):
         "t_new",
         "Second",
         status="todo",
-        assignee="scout",
+        assignee="agent_b",
         priority=3,
         body="Second body",
         created_at=200,
@@ -5404,7 +5442,7 @@ def test_forward_create_sends_priority_and_records_snapshots(tmp_path):
     assert len(creates) == 2
     item = creates[-1]["items"][0]
     assert item["priority"] == 1
-    assert item["assignee"] == "Scout"
+    assert item["assignee"] == "AgentB"
     assert item["section_id"] == TODO_ID
     assert item["description"] == "Second body\n\nHermes card t_new"
     entry = load_state(tmp_path)["tasks"]["default:t_new"]
@@ -5413,11 +5451,11 @@ def test_forward_create_sends_priority_and_records_snapshots(tmp_path):
         "title": "Second",
         "description": "Second body\n\nHermes card t_new",
         "priority": 1,
-        "assignee": "Scout",
+        "assignee": "AgentB",
     }
     card = [c for c in sync.read_cards(db) if c["id"] == "t_new"][0]
     assert entry["hsnap"] == sync.hermes_snapshot(card, TOKEN)
-    assert entry["assignee"] == "Scout"
+    assert entry["assignee"] == "AgentB"
     assert entry["pending"] is False
 
 
@@ -5487,19 +5525,19 @@ def test_content_edit_priority_only_maps_between_hermes_and_opentodo(tmp_path):
 
 def test_content_edit_assignee_mapped_unmapped_and_cleared(tmp_path):
     db, mcp, ot_id = seed_synced_card(tmp_path)
-    set_task_fields(db, "t_abc", assignee="scout")
+    set_task_fields(db, "t_abc", assignee="agent_b")
     summary = run_sync(tmp_path, mcp, db)
     assert mcp.tool_calls("update_tasks")[-1]["items"] == [
-        {"id": ot_id, "assignee": "Scout"}
+        {"id": ot_id, "assignee": "AgentB"}
     ]
     assert summary["updated"] == 1
-    assert mcp.tasks[ot_id]["assignee"] == "Scout"
+    assert mcp.tasks[ot_id]["assignee"] == "AgentB"
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
-    assert entry["hsnap"]["assignee"] == "scout"
-    assert entry["snap"]["assignee"] == "Scout"
-    assert entry["assignee"] == "Scout"
+    assert entry["hsnap"]["assignee"] == "agent_b"
+    assert entry["snap"]["assignee"] == "AgentB"
+    assert entry["assignee"] == "AgentB"
     # unmapped profile sends assignee: null (Q4)
-    set_task_fields(db, "t_abc", assignee="donna")
+    set_task_fields(db, "t_abc", assignee="guest")
     summary = run_sync(tmp_path, mcp, db)
     assert mcp.tool_calls("update_tasks")[-1]["items"] == [
         {"id": ot_id, "assignee": None}
@@ -5507,7 +5545,7 @@ def test_content_edit_assignee_mapped_unmapped_and_cleared(tmp_path):
     assert summary["updated"] == 1
     assert mcp.tasks[ot_id]["assignee"] is None
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
-    assert entry["hsnap"]["assignee"] == "donna"
+    assert entry["hsnap"]["assignee"] == "guest"
     assert entry["snap"]["assignee"] is None
     assert entry["assignee"] is None
     # cleared assignee also sends assignee: null
@@ -5531,7 +5569,7 @@ def test_content_edit_combined_changes_one_update_all_fields(tmp_path):
         title="All new",
         body="Brand new body",
         priority=3,
-        assignee="scout",
+        assignee="agent_b",
     )
     summary = run_sync(tmp_path, mcp, db)
     calls = mcp.tool_calls("update_tasks")
@@ -5542,16 +5580,16 @@ def test_content_edit_combined_changes_one_update_all_fields(tmp_path):
         "title": "All new",
         "description": "Brand new body\n\nHermes card t_abc",
         "priority": 1,
-        "assignee": "Scout",
+        "assignee": "AgentB",
     }
     assert summary["updated"] == 1
     assert mcp.tasks[ot_id]["title"] == "All new"
     assert mcp.tasks[ot_id]["description"] == "Brand new body\n\nHermes card t_abc"
     assert mcp.tasks[ot_id]["priority"] == 1
-    assert mcp.tasks[ot_id]["assignee"] == "Scout"
+    assert mcp.tasks[ot_id]["assignee"] == "AgentB"
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
     card = [c for c in sync.read_cards(db) if c["id"] == "t_abc"][0]
-    assert entry["snap"] == sync.ot_snapshot(card, TOKEN, "Scout")
+    assert entry["snap"] == sync.ot_snapshot(card, TOKEN, "AgentB")
     assert entry["hsnap"] == sync.hermes_snapshot(card, TOKEN)
     summary2 = run_sync(tmp_path, mcp, db)
     assert summary2["updated"] == 0
@@ -5569,7 +5607,7 @@ def test_unchanged_card_sends_no_update_on_rerun(tmp_path):
 
 def test_card_needs_sync_reflects_snapshot_section_and_pending(tmp_path):
     db = make_db(tmp_path)
-    add_task(db, "t_abc", title="Card", body="Body", assignee="alfred", priority=0)
+    add_task(db, "t_abc", title="Card", body="Body", assignee="agent_a", priority=0)
     card = sync.read_cards(db)[0]
     engine = sync.SyncEngine(
         make_cfg(tmp_path),
@@ -5595,7 +5633,9 @@ def test_card_needs_sync_reflects_snapshot_section_and_pending(tmp_path):
     assert engine._card_needs_sync(entry, dict(card, title="Other"), "todo") is True
     assert engine._card_needs_sync(entry, dict(card, body="Other body"), "todo") is True
     assert engine._card_needs_sync(entry, dict(card, priority=2), "todo") is True
-    assert engine._card_needs_sync(entry, dict(card, assignee="scout"), "todo") is True
+    assert (
+        engine._card_needs_sync(entry, dict(card, assignee="agent_b"), "todo") is True
+    )
     assert engine._card_needs_sync(dict(entry, section="Done"), card, "todo") is True
     assert engine._card_needs_sync(dict(entry, pending=True), card, "todo") is True
     assert engine._card_needs_sync(dict(entry, ot_id=None), card, "todo") is True
@@ -5798,7 +5838,7 @@ def test_legacy_entry_seeds_snapshots_without_update_then_content_edit_updates(
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
     card = [c for c in sync.read_cards(db) if c["id"] == "t_abc"][0]
     assert entry["hsnap"] == sync.hermes_snapshot(card, TOKEN)
-    assert entry["snap"] == sync.ot_snapshot(card, TOKEN, "Alfred")
+    assert entry["snap"] == sync.ot_snapshot(card, TOKEN, "AgentA")
     assert entry["snap"]["title"] == "Card"
     assert entry["hsnap"]["title"] == "Card"
 
@@ -5808,7 +5848,7 @@ def test_legacy_entry_seeds_snapshots_without_update_then_content_edit_updates(
         title="Edited title",
         body="Edited body",
         priority=3,
-        assignee="scout",
+        assignee="agent_b",
     )
     summary2 = run_sync(tmp_path, mcp, db)
     calls = mcp.tool_calls("update_tasks")
@@ -5819,7 +5859,7 @@ def test_legacy_entry_seeds_snapshots_without_update_then_content_edit_updates(
             "title": "Edited title",
             "description": "Edited body\n\nHermes card t_abc",
             "priority": 1,
-            "assignee": "Scout",
+            "assignee": "AgentB",
         }
     ]
     assert summary2["updated"] == 1
@@ -5840,7 +5880,7 @@ def test_legacy_entry_scoped_reconcile_seeds_snapshots(tmp_path):
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
     card = [c for c in sync.read_cards(db) if c["id"] == "t_abc"][0]
     assert entry["hsnap"] == sync.hermes_snapshot(card, TOKEN)
-    assert entry["snap"] == sync.ot_snapshot(card, TOKEN, "Alfred")
+    assert entry["snap"] == sync.ot_snapshot(card, TOKEN, "AgentA")
 
 
 def test_bootstrap_per_item_failure_does_not_stall_other_cards(tmp_path):
@@ -6035,7 +6075,7 @@ def test_missing_project_then_missing_sections_warn_separately(tmp_path):
     [
         ("body", "Changed body after gone"),
         ("priority", 3),
-        ("assignee", "scout"),
+        ("assignee", "agent_b"),
     ],
 )
 def test_gone_entry_recreated_on_body_priority_assignee_edit(tmp_path, field, value):
@@ -6062,7 +6102,7 @@ def test_gone_entry_recreated_on_body_priority_assignee_edit(tmp_path, field, va
     elif field == "priority":
         assert new_task["priority"] == sync.hermes_priority_to_ot(value)
     else:
-        assert new_task["assignee"] == "Scout"
+        assert new_task["assignee"] == "AgentB"
 
 
 @pytest.mark.parametrize(
@@ -6070,7 +6110,7 @@ def test_gone_entry_recreated_on_body_priority_assignee_edit(tmp_path, field, va
     [
         ("body", "Changed body after legacy gone"),
         ("priority", 3),
-        ("assignee", "scout"),
+        ("assignee", "agent_b"),
     ],
 )
 def test_legacy_gone_entry_without_hsnap_seeds_then_edit_recreates(
@@ -6099,7 +6139,7 @@ def test_legacy_gone_entry_without_hsnap_seeds_then_edit_recreates(
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
     card = [c for c in sync.read_cards(db) if c["id"] == "t_abc"][0]
     assert entry["hsnap"] == sync.hermes_snapshot(card, TOKEN)
-    assert entry["snap"] == sync.ot_snapshot(card, TOKEN, "Alfred")
+    assert entry["snap"] == sync.ot_snapshot(card, TOKEN, "AgentA")
     assert entry["gone"] is True
     assert entry["ot_id"] == ot_id
 
@@ -6117,7 +6157,7 @@ def test_legacy_gone_entry_without_hsnap_seeds_then_edit_recreates(
     elif field == "priority":
         assert new_task["priority"] == sync.hermes_priority_to_ot(value)
     else:
-        assert new_task["assignee"] == "Scout"
+        assert new_task["assignee"] == "AgentB"
 
 
 def test_bootstrap_completion_chunk_persists_entries_and_resumes_after_failure(
@@ -6246,7 +6286,7 @@ def test_ot_create_mirrors_new_opentodo_task(tmp_path, monkeypatch):
         "Do the OT thing",
         description="Full OT description",
         section_id=READY_ID,
-        assignee="Jarvis",
+        assignee="MyAgent",
         priority=1,
     )
     api = install_kanban_api(monkeypatch, db)
@@ -6272,12 +6312,12 @@ def test_ot_create_mirrors_new_opentodo_task(tmp_path, monkeypatch):
     assert entry["status"] == "ready"
     assert entry["last_status"] == "ready"
     assert entry["section"] == "Ready"
-    assert entry["assignee"] == "Jarvis"
+    assert entry["assignee"] == "MyAgent"
     assert entry["snap"] == {
         "title": "Do the OT thing",
         "description": "Full OT description",
         "priority": 1,
-        "assignee": "Jarvis",
+        "assignee": "MyAgent",
     }
     assert entry["hsnap"] == {
         "title": "Do the OT thing",
@@ -6312,19 +6352,17 @@ def test_ot_create_fallback_body_truncation_and_casefold_assignee(
         "Long title " * 60,
         description="",
         section_id=READY_ID,
-        assignee="alfred",
+        assignee="agenta",
         priority=4,
     )
     api = install_kanban_api(monkeypatch, db)
     summary = run_sync(tmp_path, mcp, db)
     assert summary["ot_created"] == 1
     call = api.tool_calls("create_task")[0]
-    assert call["assignee"] == "alfred"
+    assert call["assignee"] == "agent_a"
     assert call["priority"] == sync.ot_priority_to_hermes(4) == 0
     assert len(call["title"]) == 500
-    assert call["body"] == (
-        "Created in OpenTodo (Agents → Kanban task ot-101). No description."
-    )
+    assert call["body"] == ("Created in OpenTodo (task ot-101). No description.")
 
 
 def test_ot_create_skips_unassigned_footer_and_unmapped_tasks(tmp_path, monkeypatch):
@@ -6332,7 +6370,7 @@ def test_ot_create_skips_unassigned_footer_and_unmapped_tasks(tmp_path, monkeypa
     mcp = FakeMcp()
     seed_ot_task(mcp, "ot-none", "No assignee", assignee=None)
     seed_ot_task(mcp, "ot-foot", "Footer task", description="Body\n\nHermes card t_abc")
-    seed_ot_task(mcp, "ot-unmapped", "Donna task", assignee="Donna")
+    seed_ot_task(mcp, "ot-unmapped", "Guest task", assignee="Guest")
     api = install_kanban_api(monkeypatch, db)
     summary = run_sync(tmp_path, mcp, db)
     assert summary["ot_created"] == 0
@@ -6346,7 +6384,7 @@ def test_ot_create_skips_unassigned_footer_and_unmapped_tasks(tmp_path, monkeypa
 def test_ot_create_failure_pending_backoff_and_retry(tmp_path, monkeypatch):
     db = make_db(tmp_path)
     mcp = FakeMcp()
-    seed_ot_task(mcp, "ot-fail", "Retry me", assignee="Jarvis")
+    seed_ot_task(mcp, "ot-fail", "Retry me", assignee="MyAgent")
     api = install_kanban_api(monkeypatch, db)
     api.fail_create = RuntimeError("create boom")
     clock = [1_800_000_000.0]
@@ -6390,7 +6428,7 @@ def test_ot_backfill_completed_task_creates_and_completes_card_once(
         "Done in OT",
         description="Completed work",
         section_id=DONE_ID,
-        assignee="Jarvis",
+        assignee="MyAgent",
         completed=True,
         completed_at="2026-12-21T13:54:29Z",
     )
@@ -6407,7 +6445,7 @@ def test_ot_backfill_completed_task_creates_and_completes_card_once(
         mcp,
         "ot-done-foot",
         "Done with footer",
-        assignee="Jarvis",
+        assignee="MyAgent",
         description="Done\n\nHermes card t_xyz",
         section_id=DONE_ID,
         completed=True,
@@ -6465,7 +6503,7 @@ def test_ot_backfill_completion_failure_retries_without_duplicate_create(
         "Done in OT",
         description="Completed work",
         section_id=DONE_ID,
-        assignee="Jarvis",
+        assignee="MyAgent",
         completed=True,
         completed_at="2026-12-21T13:54:29Z",
     )
@@ -6506,7 +6544,7 @@ def test_ot_edit_merge_applies_ot_only_changes(tmp_path, monkeypatch):
             "title": "OT new title",
             "description": "OT new description",
             "priority": 1,
-            "assignee": "Scout",
+            "assignee": "AgentB",
         }
     )
     summary = run_sync(tmp_path, mcp, db)
@@ -6519,29 +6557,31 @@ def test_ot_edit_merge_applies_ot_only_changes(tmp_path, monkeypatch):
         "body": "OT new description",
         "priority": sync.ot_priority_to_hermes(1),
     }
-    assert api.tool_calls("reassign_task") == [{"task_id": "t_abc", "profile": "scout"}]
+    assert api.tool_calls("reassign_task") == [
+        {"task_id": "t_abc", "profile": "agent_b"}
+    ]
     assert task_status(db, "t_abc") == "ready"
     conn = sqlite3.connect(db)
     row = conn.execute(
         "SELECT title, body, priority, assignee FROM tasks WHERE id = 't_abc'"
     ).fetchone()
     conn.close()
-    assert row == ("OT new title", "OT new description", 3, "scout")
+    assert row == ("OT new title", "OT new description", 3, "agent_b")
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
     assert entry["snap"] == {
         "title": "OT new title",
         "description": "OT new description",
         "priority": 1,
-        "assignee": "Scout",
+        "assignee": "AgentB",
     }
     assert entry["hsnap"] == {
         "title": "OT new title",
         "body": "OT new description",
         "priority": 3,
-        "assignee": "scout",
+        "assignee": "agent_b",
     }
     assert entry["title"] == "OT new title"
-    assert entry["assignee"] == "Scout"
+    assert entry["assignee"] == "AgentB"
     # rerun: no duplicate writes
     summary2 = run_sync(tmp_path, mcp, db)
     assert summary2["ot_updated"] == 0
@@ -6576,7 +6616,7 @@ def test_ot_merge_does_not_write_hermes_on_hermes_only_change(tmp_path, monkeypa
         title="Hermes new title",
         body="Hermes new body",
         priority=2,
-        assignee="scout",
+        assignee="agent_b",
     )
     summary = run_sync(tmp_path, mcp, db)
     assert summary["updated"] == 1
@@ -6589,7 +6629,7 @@ def test_ot_merge_does_not_write_hermes_on_hermes_only_change(tmp_path, monkeypa
     assert item["title"] == "Hermes new title"
     assert item["description"] == "Hermes new body\n\nHermes card t_abc"
     assert item["priority"] == sync.hermes_priority_to_ot(2)
-    assert item["assignee"] == "Scout"
+    assert item["assignee"] == "AgentB"
     assert mcp.tasks[ot_id]["title"] == "Hermes new title"
 
 
@@ -6644,7 +6684,7 @@ def test_ot_merge_conflict_hermes_wins_and_logs_once(
 def test_ot_assignee_deferred_then_retried(tmp_path, monkeypatch, mode):
     db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch)
     mcp.tasks[ot_id]["title"] = "New title"
-    mcp.tasks[ot_id]["assignee"] = "Scout"
+    mcp.tasks[ot_id]["assignee"] = "AgentB"
     if mode == "false":
         api.refuse_reassign = True
     else:
@@ -6656,7 +6696,7 @@ def test_ot_assignee_deferred_then_retried(tmp_path, monkeypatch, mode):
     assert len(api.tool_calls("reassign_task")) == 1
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
     assert entry["snap"]["title"] == "Card title"
-    assert entry["snap"]["assignee"] == "Alfred"
+    assert entry["snap"]["assignee"] == "AgentA"
     pending = entry["ot_pending"]
     assert pending["kind"] == "assignee"
     assert pending["attempts"] == 1
@@ -6674,58 +6714,58 @@ def test_ot_assignee_deferred_then_retried(tmp_path, monkeypatch, mode):
     assert "body" not in edits[0]
     reassigns = api.tool_calls("reassign_task")
     assert len(reassigns) == 2
-    assert reassigns[-1] == {"task_id": "t_abc", "profile": "scout"}
+    assert reassigns[-1] == {"task_id": "t_abc", "profile": "agent_b"}
     entry2 = load_state(tmp_path)["tasks"]["default:t_abc"]
     assert "ot_pending" not in entry2
     assert entry2["snap"]["title"] == "New title"
-    assert entry2["snap"]["assignee"] == "Scout"
+    assert entry2["snap"]["assignee"] == "AgentB"
     assert entry2["hsnap"]["title"] == "New title"
-    assert entry2["hsnap"]["assignee"] == "scout"
-    assert entry2["assignee"] == "Scout"
+    assert entry2["hsnap"]["assignee"] == "agent_b"
+    assert entry2["assignee"] == "AgentB"
     assert task_status(db, "t_abc") == "ready"
 
 
 def test_ot_merge_unmapped_assignee_logs_once_no_reassign(tmp_path, monkeypatch):
     db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch)
-    mcp.tasks[ot_id]["assignee"] = "Donna"
+    mcp.tasks[ot_id]["assignee"] = "Guest"
     summary = run_sync(tmp_path, mcp, db)
     assert summary["ot_updated"] == 0
     assert api.tool_calls("reassign_task") == []
     line = (
-        "ot->hermes: default:t_abc assignee Donna has no Hermes profile; not reassigned"
+        "ot->hermes: default:t_abc assignee Guest has no Hermes profile; not reassigned"
     )
     log = (tmp_path / "sync.log").read_text("utf-8")
     assert log.count(line) == 1
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
-    assert entry["ot_unmapped_assignee"] == "Donna"
-    assert entry["snap"]["assignee"] == "Alfred"
+    assert entry["ot_unmapped_assignee"] == "Guest"
+    assert entry["snap"]["assignee"] == "AgentA"
     summary2 = run_sync(tmp_path, mcp, db)
     assert summary2["ot_updated"] == 0
     assert api.tool_calls("reassign_task") == []
     assert (tmp_path / "sync.log").read_text("utf-8").count(line) == 1
     # once the mapping exists, the next engine reassigns the card
     mapped = {
-        "default": "Jarvis",
-        "alfred": "Alfred",
-        "scout": "Scout",
-        "scribe": "Scribe",
-        "tutor": "Tutor",
-        "donna": "Donna",
+        "default": "MyAgent",
+        "agent_a": "AgentA",
+        "agent_b": "AgentB",
+        "agent_c": "AgentC",
+        "agent_d": "AgentD",
+        "guest": "Guest",
     }
     summary3 = run_sync(tmp_path, mcp, db, cfg_overrides={"assignee_map": mapped})
     assert summary3["ot_updated"] == 1
-    assert api.tool_calls("reassign_task") == [{"task_id": "t_abc", "profile": "donna"}]
+    assert api.tool_calls("reassign_task") == [{"task_id": "t_abc", "profile": "guest"}]
     entry3 = load_state(tmp_path)["tasks"]["default:t_abc"]
     assert "ot_unmapped_assignee" not in entry3
-    assert entry3["snap"]["assignee"] == "Donna"
-    assert entry3["hsnap"]["assignee"] == "donna"
-    assert entry3["assignee"] == "Donna"
+    assert entry3["snap"]["assignee"] == "Guest"
+    assert entry3["hsnap"]["assignee"] == "guest"
+    assert entry3["assignee"] == "Guest"
     conn = sqlite3.connect(db)
     assignee = conn.execute("SELECT assignee FROM tasks WHERE id = 't_abc'").fetchone()[
         0
     ]
     conn.close()
-    assert assignee == "donna"
+    assert assignee == "guest"
     assert (tmp_path / "sync.log").read_text("utf-8").count(line) == 1
 
 
@@ -6735,7 +6775,7 @@ def test_ot_merge_unmapped_assignee_logs_once_no_reassign(tmp_path, monkeypatch)
 def test_ot_comment_mirrors_to_hermes_once(tmp_path, monkeypatch):
     db = make_db(tmp_path)
     mcp = FakeMcp()
-    seed_ot_task(mcp, "ot-100", "OT task", description="Desc", assignee="Jarvis")
+    seed_ot_task(mcp, "ot-100", "OT task", description="Desc", assignee="MyAgent")
     api = install_kanban_api(monkeypatch, db)
     run_sync(tmp_path, mcp, db)
     assert load_state(tmp_path)["tasks"]["default:hcard-1"]["ot_comment_watermark"] == 0
@@ -6763,18 +6803,18 @@ def test_forward_comments_skip_opentodo_echo_and_advance_watermark(tmp_path):
     mcp = FakeMcp()
     run_sync(tmp_path, mcp, db)
     add_comment(db, "t_abc", "opentodo", "x")
-    add_comment(db, "t_abc", "alfred", "[OpenTodo] hello")
+    add_comment(db, "t_abc", "agent_a", "[OpenTodo] hello")
     summary = run_sync(tmp_path, mcp, db)
     assert mcp.tool_calls("add_comment") == []
     assert summary["commented"] == 0
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
     assert entry["last_comment_id"] == 2
     assert entry["pending"] is False
-    add_comment(db, "t_abc", "alfred", "real note")
+    add_comment(db, "t_abc", "agent_a", "real note")
     summary = run_sync(tmp_path, mcp, db)
     calls = mcp.tool_calls("add_comment")
     assert len(calls) == 1
-    assert calls[0]["body"] == "**alfred**: real note"
+    assert calls[0]["body"] == "**agent_a**: real note"
     assert load_state(tmp_path)["tasks"]["default:t_abc"]["last_comment_id"] == 3
 
 
@@ -6783,14 +6823,14 @@ def test_forward_comment_records_mirrored_id_and_ot_does_not_echo(
 ):
     db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch)
     # Hermes-side comment is mirrored to OpenTodo and its deterministic id recorded
-    add_comment(db, "t_abc", "alfred", "hello")
+    add_comment(db, "t_abc", "agent_a", "hello")
     summary = run_sync(tmp_path, mcp, db)
     assert summary["commented"] == 1
     cid = sync.deterministic_uuid("default", "t_abc", "comment:1")
     calls = mcp.tool_calls("add_comment")
     assert calls[-1] == {
         "task_id": ot_id,
-        "body": "**alfred**: hello",
+        "body": "**agent_a**: hello",
         "id": cid,
     }
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
@@ -6809,8 +6849,8 @@ def test_ot_comment_legacy_entry_mirrors_genuine_and_skips_mirror_shapes(
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
     assert "ot_comment_watermark" not in entry
     mcp.seed_comment(ot_id, "old five", author="Mohamed", cid=5)
-    mcp.seed_comment(ot_id, "**alfred**: already mirrored", author="Mohamed", cid=6)
-    mcp.seed_comment(ot_id, "Working: alfred", author="Mohamed", cid=7)
+    mcp.seed_comment(ot_id, "**agent_a**: already mirrored", author="Mohamed", cid=6)
+    mcp.seed_comment(ot_id, "Working: agent_a", author="Mohamed", cid=7)
     mcp.seed_comment(ot_id, "old genuine", author="Nour", cid=8)
     summary = run_sync(tmp_path, mcp, db)
     assert summary["ot_commented"] == 2
@@ -7049,8 +7089,8 @@ def test_get_task_transient_error_records_error_and_other_tasks_continue(
     tmp_path, monkeypatch
 ):
     db = make_db(tmp_path)
-    add_task(db, "t_a", "Card A", status="ready", assignee="alfred", created_at=100)
-    add_task(db, "t_b", "Card B", status="ready", assignee="alfred", created_at=200)
+    add_task(db, "t_a", "Card A", status="ready", assignee="agent_a", created_at=100)
+    add_task(db, "t_b", "Card B", status="ready", assignee="agent_a", created_at=200)
     mcp = FakeMcp()
     install_kanban_api(monkeypatch, db)
     run_sync(tmp_path, mcp, db)
@@ -7103,7 +7143,7 @@ def test_ot_backfill_hermes_closed_card_not_wedged(tmp_path, monkeypatch, status
         "Done in OT",
         description="Completed work",
         section_id=DONE_ID,
-        assignee="Jarvis",
+        assignee="MyAgent",
         priority=4,
         completed=True,
         completed_at="2026-12-21T13:54:29Z",
@@ -7116,13 +7156,13 @@ def test_ot_backfill_hermes_closed_card_not_wedged(tmp_path, monkeypatch, status
         "status": "ready",
         "last_status": "ready",
         "section": "Ready",
-        "assignee": "Jarvis",
+        "assignee": "MyAgent",
         "title": "Done in OT",
         "snap": {
             "title": "Done in OT",
             "description": "Completed work",
             "priority": 4,
-            "assignee": "Jarvis",
+            "assignee": "MyAgent",
         },
         "hsnap": {
             "title": "Done in OT",
@@ -7183,7 +7223,7 @@ def test_ot_backfill_truncated_list_does_not_set_migration_flag(tmp_path, monkey
         "Done in OT",
         description="Completed work",
         section_id=DONE_ID,
-        assignee="Jarvis",
+        assignee="MyAgent",
         priority=4,
         completed=True,
         completed_at="2026-12-21T13:54:29Z",
@@ -7201,7 +7241,7 @@ def test_ot_backfill_truncated_list_does_not_set_migration_flag(tmp_path, monkey
         "completed": True,
         "completed_at": "2026-12-21T13:54:29Z",
         "priority": 4,
-        "assignee": "Jarvis",
+        "assignee": "MyAgent",
     }
 
     def paginated(name, arguments):
@@ -7262,9 +7302,9 @@ def test_ot_list_tasks_missing_section_id_is_safe_and_idle(tmp_path, monkeypatch
 
 def test_ot_rotation_when_candidates_exceed_get_task_budget(tmp_path, monkeypatch):
     db = make_db(tmp_path)
-    add_task(db, "t_a", "Card A", status="ready", assignee="alfred", created_at=100)
-    add_task(db, "t_b", "Card B", status="ready", assignee="alfred", created_at=200)
-    add_task(db, "t_c", "Card C", status="ready", assignee="alfred", created_at=300)
+    add_task(db, "t_a", "Card A", status="ready", assignee="agent_a", created_at=100)
+    add_task(db, "t_b", "Card B", status="ready", assignee="agent_a", created_at=200)
+    add_task(db, "t_c", "Card C", status="ready", assignee="agent_a", created_at=300)
     mcp = FakeMcp()
     api = install_kanban_api(monkeypatch, db)
     run_sync(tmp_path, mcp, db)
@@ -7318,9 +7358,9 @@ def _remap_card_ot_ids(tmp_path, db, remap):
 
 def test_ot_rotation_sorts_by_ot_id_when_card_order_is_reversed(tmp_path, monkeypatch):
     db = make_db(tmp_path)
-    add_task(db, "t_a", "Card A", status="ready", assignee="alfred", created_at=100)
-    add_task(db, "t_b", "Card B", status="ready", assignee="alfred", created_at=200)
-    add_task(db, "t_c", "Card C", status="ready", assignee="alfred", created_at=300)
+    add_task(db, "t_a", "Card A", status="ready", assignee="agent_a", created_at=100)
+    add_task(db, "t_b", "Card B", status="ready", assignee="agent_a", created_at=200)
+    add_task(db, "t_c", "Card C", status="ready", assignee="agent_a", created_at=300)
     mcp = FakeMcp()
     api = install_kanban_api(monkeypatch, db)
     run_sync(tmp_path, mcp, db)
@@ -7367,9 +7407,9 @@ def test_ot_rotation_sorts_by_ot_id_when_card_order_is_reversed(tmp_path, monkey
 
 def test_ot_rotation_mixed_ot_ids_first_key_above_cursor(tmp_path, monkeypatch):
     db = make_db(tmp_path)
-    add_task(db, "t_a", "Card A", status="ready", assignee="alfred", created_at=100)
-    add_task(db, "t_b", "Card B", status="ready", assignee="alfred", created_at=200)
-    add_task(db, "t_c", "Card C", status="ready", assignee="alfred", created_at=300)
+    add_task(db, "t_a", "Card A", status="ready", assignee="agent_a", created_at=100)
+    add_task(db, "t_b", "Card B", status="ready", assignee="agent_a", created_at=200)
+    add_task(db, "t_c", "Card C", status="ready", assignee="agent_a", created_at=300)
     mcp = FakeMcp()
     api = install_kanban_api(monkeypatch, db)
     run_sync(tmp_path, mcp, db)
@@ -7414,7 +7454,7 @@ def test_ot_body_sent_to_hermes_is_excerpted_and_redacted(tmp_path, monkeypatch)
     long_desc = f"Intro {secret} " + "detail " * 200
     db = make_db(tmp_path)
     mcp = FakeMcp()
-    seed_ot_task(mcp, "ot-100", "OT task", description=long_desc, assignee="Jarvis")
+    seed_ot_task(mcp, "ot-100", "OT task", description=long_desc, assignee="MyAgent")
     api = install_kanban_api(monkeypatch, db)
     summary = run_sync(tmp_path, mcp, db)
     assert summary["ot_created"] == 1
@@ -7541,7 +7581,7 @@ def test_ot_create_retries_initial_status_for_real_api_shape(tmp_path, monkeypat
         "ot-100",
         "Do the OT thing",
         description="Full OT description",
-        assignee="Jarvis",
+        assignee="MyAgent",
         priority=1,
     )
     api = install_kanban_api(monkeypatch, db)
@@ -7572,23 +7612,23 @@ def test_ot_task_assignee_reads_untrusted_text_live_list_rows(tmp_path, monkeypa
             {
                 "id": "ot-1",
                 "assignee_id": "assignee-uuid",
-                "untrusted_text": {"assignee": " Jarvis "},
+                "untrusted_text": {"assignee": " MyAgent "},
             }
         )
-        == "Jarvis"
+        == "MyAgent"
     )
-    assert sync.SyncEngine._ot_task_assignee({"assignee": "Alfred"}) == "Alfred"
+    assert sync.SyncEngine._ot_task_assignee({"assignee": "AgentA"}) == "AgentA"
     assert (
         sync.SyncEngine._ot_task_assignee(
-            {"assignee": "Alfred", "untrusted_text": {"assignee": "  "}}
+            {"assignee": "AgentA", "untrusted_text": {"assignee": "  "}}
         )
-        == "Alfred"
+        == "AgentA"
     )
     assert (
         sync.SyncEngine._ot_task_assignee(
-            {"assignee": "Alfred", "untrusted_text": "not-a-dict"}
+            {"assignee": "AgentA", "untrusted_text": "not-a-dict"}
         )
-        == "Alfred"
+        == "AgentA"
     )
     assert sync.SyncEngine._ot_task_assignee({"untrusted_text": {}}) is None
     assert (
@@ -7604,8 +7644,8 @@ def test_ot_task_assignee_reads_untrusted_text_live_list_rows(tmp_path, monkeypa
     assert "assignee deferred" not in (tmp_path / "sync.log").read_text("utf-8")
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
     assert "ot_pending" not in entry
-    assert entry["snap"]["assignee"] == "Alfred"
-    assert entry["hsnap"]["assignee"] == "alfred"
+    assert entry["snap"]["assignee"] == "AgentA"
+    assert entry["hsnap"]["assignee"] == "agent_a"
 
 
 def test_ot_create_from_live_list_row_with_untrusted_text_assignee(
@@ -7619,7 +7659,7 @@ def test_ot_create_from_live_list_row_with_untrusted_text_assignee(
         "ot-100",
         "Live OT task",
         description="Full OT description",
-        assignee="Jarvis",
+        assignee="MyAgent",
         priority=1,
     )
     api = install_kanban_api(monkeypatch, db)
@@ -7633,34 +7673,34 @@ def test_ot_create_from_live_list_row_with_untrusted_text_assignee(
     assert calls[0]["priority"] == sync.ot_priority_to_hermes(1)
     entry = load_state(tmp_path)["tasks"]["default:hcard-1"]
     assert entry["ot_id"] == "ot-100"
-    assert entry["snap"]["assignee"] == "Jarvis"
+    assert entry["snap"]["assignee"] == "MyAgent"
     assert entry["hsnap"]["assignee"] == "default"
 
 
-def test_ot_create_from_live_list_row_alfred_assignee(tmp_path, monkeypatch):
+def test_ot_create_from_live_list_row_agent_a_assignee(tmp_path, monkeypatch):
     db = make_db(tmp_path)
     mcp = FakeMcp()
     mcp.live_shapes = True
-    seed_ot_task(mcp, "ot-alfred", "Alfred OT task", assignee="Alfred")
+    seed_ot_task(mcp, "ot-agent_a", "AgentA OT task", assignee="AgentA")
     api = install_kanban_api(monkeypatch, db)
     summary = run_sync(tmp_path, mcp, db)
     assert summary["ot_created"] == 1
     calls = api.tool_calls("create_task")
     assert len(calls) == 1
-    assert calls[0]["assignee"] == "alfred"
+    assert calls[0]["assignee"] == "agent_a"
     entry = load_state(tmp_path)["tasks"]["default:hcard-1"]
-    assert entry["snap"]["assignee"] == "Alfred"
-    assert entry["hsnap"]["assignee"] == "alfred"
+    assert entry["snap"]["assignee"] == "AgentA"
+    assert entry["hsnap"]["assignee"] == "agent_a"
 
 
 def test_ot_comments_from_live_get_task_payload_once(tmp_path, monkeypatch):
     db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch, live_shapes=True)
     cid = "7f1a0c1e-8a52-4d4a-9e7a-0d0e2a6f1b11"
-    mcp.seed_comment(ot_id, "Please check live", author="Jarvis", cid=cid)
+    mcp.seed_comment(ot_id, "Please check live", author="MyAgent", cid=cid)
     mcp.seed_comment(
         ot_id,
-        "Working: alfred",
-        author="Jarvis",
+        "Working: agent_a",
+        author="MyAgent",
         cid="3b2c5f7e-1a2b-4c3d-8e9f-0a1b2c3d4e5f",
     )
     summary = run_sync(tmp_path, mcp, db)
@@ -7669,7 +7709,7 @@ def test_ot_comments_from_live_get_task_payload_once(tmp_path, monkeypatch):
         {
             "task_id": "t_abc",
             "author": "opentodo",
-            "body": "[OpenTodo] Jarvis: Please check live",
+            "body": "[OpenTodo] MyAgent: Please check live",
         }
     ]
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]

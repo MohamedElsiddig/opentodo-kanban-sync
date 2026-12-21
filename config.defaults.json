@@ -1,8 +1,8 @@
 {
   "enabled": true,
-  "mcp_url": "https://todo.internal/mcp",
+  "mcp_url": "",
   "token_env": "MCP_OPENTODO_API_KEY",
-  "workspace": "Agents",
+  "workspace": "",
   "project_name": "Kanban",
   "project_id": "",
   "section_triage": "Triage",
@@ -21,13 +21,7 @@
     "Review",
     "Done"
   ],
-  "assignee_map": {
-    "default": "Jarvis",
-    "alfred": "Alfred",
-    "scout": "Scout",
-    "scribe": "Scribe",
-    "tutor": "Tutor"
-  },
+  "assignee_map": {},
   "board": "default",
   "state_file": "",
   "log_file": "",

@@ -1,8 +1,8 @@
 """OpenTodo kanban mirror core.
 
 Hermes kanban is the source of truth. Forward: the Hermes kanban board DB is
-read (read-only SQLite) and mirrored to the OpenTodo project ``Kanban`` in
-workspace ``Agents``. Reverse (optional, ``reverse_sync``): a mirrored OpenTodo
+read (read-only SQLite) and mirrored to a configured OpenTodo project in the
+configured workspace. Reverse (optional, ``reverse_sync``): a mirrored OpenTodo
 task completed on the OpenTodo side completes its Hermes card through the
 supported Hermes kanban API (never a raw SQL write). No exception ever escapes
 into a kanban hook (every entry point is wrapped in ``try/except``).
@@ -58,18 +58,12 @@ DEFAULT_SECTION_ORDER = [
 _SECTION_RENAMES = {"To do": "Todo", "In progress": "In Progress", "Done": "Done"}
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
-DEFAULT_ASSIGNEE_MAP = {
-    "default": "Jarvis",
-    "alfred": "Alfred",
-    "scout": "Scout",
-    "scribe": "Scribe",
-    "tutor": "Tutor",
-}
+DEFAULT_ASSIGNEE_MAP = {}
 DEFAULTS_FALLBACK = {
     "enabled": True,
-    "mcp_url": "https://todo.internal/mcp",
+    "mcp_url": "",
     "token_env": "MCP_OPENTODO_API_KEY",
-    "workspace": "Agents",
+    "workspace": "",
     "project_name": "Kanban",
     "project_id": "",
     "section_triage": "Triage",
@@ -1558,7 +1552,7 @@ class SyncEngine:
     def resolve_project(self, state: dict, client: Any, force: bool = False) -> dict:
         cached = state.get("project") or {}
         wanted_id = str(self.cfg.get("project_id") or "").strip()
-        workspace = str(self.cfg.get("workspace") or "Agents")
+        workspace = str(self.cfg.get("workspace") or "")
         name = str(self.cfg.get("project_name") or "Kanban")
         ttl = self._cfg_float("project_cache_ttl_seconds", 900)
         if not force and isinstance(cached, dict) and cached.get("id"):
@@ -3011,7 +3005,7 @@ class SyncEngine:
         body = (
             desc_send
             if desc_send
-            else f"Created in OpenTodo (Agents → Kanban task {ot_id}). No description."
+            else f"Created in OpenTodo (task {ot_id}). No description."
         )
         ot_priority = self._ot_task_priority(task)
         ot_assignee = self._ot_task_assignee(task)
@@ -4523,6 +4517,14 @@ class SyncEngine:
         board = (board or str(self.cfg.get("board") or "default")).strip() or "default"
         if not self.cfg.get("enabled", True):
             return self.summary
+        missing_config = [
+            k
+            for k in ("mcp_url", "workspace")
+            if not str(self.cfg.get(k) or "").strip()
+        ]
+        if missing_config:
+            self._log_missing_config(missing_config)
+            return self.summary
         if not self.token:
             self._log_no_token()
             return self.summary
@@ -4572,7 +4574,9 @@ class SyncEngine:
             self.summary["errors"].append(msg)
             self._log(f"board={board} project resolution failed: {msg}")
             return self.summary
-        state.setdefault("meta", {}).setdefault("warned", {}).pop("missing_token", None)
+        warned_meta = state.setdefault("meta", {}).setdefault("warned", {})
+        warned_meta.pop("missing_token", None)
+        warned_meta.pop("missing_config", None)
         stopped = False
         if not scoped and not self._bootstrap_done(state):
             try:
@@ -4801,6 +4805,39 @@ class SyncEngine:
                 f"{pruned_note}{extra_notes}"
             )
         return self.summary
+
+    def _log_missing_config(self, missing: list[str]) -> None:
+        signature = ",".join(missing)
+        seen_key = f"missing_config:{signature}"
+        if seen_key in self._warned_logged:
+            return
+        self._warned_logged.add(seen_key)
+        flagged = False
+
+        def mark(state: dict) -> bool:
+            warned = state.setdefault("meta", {}).setdefault("warned", {})
+            if warned.get("missing_config") != signature:
+                warned["missing_config"] = signature
+                return True
+            return False
+
+        try:
+            result = self.state_store.mutate(mark)
+            if result is None:
+                flagged = True
+            else:
+                flagged = bool(result)
+        except Exception:
+            flagged = True
+        if flagged:
+            fixes = "; ".join(
+                f"hermes config set plugins.entries.{PLUGIN_NAME}.settings.{k} <value>"
+                for k in missing
+            )
+            self._log(
+                f"config incomplete: missing {', '.join(missing)}; "
+                f"mirror paused (no-op). Fix: {fixes}"
+            )
 
     def _log_no_token(self) -> None:
         if "missing_token" in self._warned_logged:

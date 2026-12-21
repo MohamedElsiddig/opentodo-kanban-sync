@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Shareable defaults: `mcp_url` and `workspace` no longer ship hard-coded and
+  must be configured (`assignee_map` defaults to `{}`); until both are set the
+  tick logs one "config incomplete" warning and stays a no-op. Removed
+  host-specific URLs, workspace/roster names and example UUIDs from the repo.
+- Added `AGENTS.md`: install, configure and verify guide for agents.
+
 ## 0.4.0
 
 Two-way sync. Hermes kanban stays the source of truth and wins conflicts.
@@ -34,8 +42,8 @@ Two-way sync. Hermes kanban stays the source of truth and wins conflicts.
   `1→3, 2→2, 3→1, 4→0`.
 - OpenTodo → Hermes create: unmapped open OpenTodo tasks in the Kanban project
   with an agent assignee (reverse `assignee_map`, case-insensitive:
-  `Jarvis→default`, `Alfred→alfred`, `Scout→scout`, `Scribe→scribe`,
-  `Tutor→tutor`) create a Hermes card through `kanban_db.create_task`
+  e.g. `MyAgent→default`, `AgentA→agent_a`) create a Hermes card through
+  `kanban_db.create_task`
   (`created_by="opentodo"`, `workspace_kind="scratch"`,
   `idempotency_key="opentodo:<ot_id>"`, mapped priority; title ≤500 chars,
   body excerpted to 800 chars and secret-redacted). The plugin requests a
@@ -146,6 +154,7 @@ Two-way sync. Hermes kanban stays the source of truth and wins conflicts.
 
 ## 0.1.0
 
-- Forward mirror of Hermes kanban cards into OpenTodo Agents → Kanban: create,
+- Forward mirror of Hermes kanban cards into the configured OpenTodo workspace
+  (project `Kanban`): create,
   section moves, comments, block reasons, completion summaries, optional
   `complete_on_done`.
