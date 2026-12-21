@@ -6,6 +6,8 @@ import json
 import sqlite3
 import sys
 import time
+import types
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -275,9 +277,71 @@ class FakeMcp:
                 "id": cid,
                 "task_id": arguments["task_id"],
                 "body": arguments["body"],
+                "author": arguments.get("author", "Mohamed"),
+                "created_at": arguments.get("created_at", "2026-12-21T12:00:00Z"),
             }
             return {"changed": 1, "results": [{"id": cid, "status": "created"}]}
+        if name == "get_task":
+            tid = str(arguments.get("id"))
+            self._require_present([tid])
+            task = self.tasks.get(tid)
+            if task is None:
+                raise sync.McpError(
+                    "no such task (unknown, deleted, or not visible to you);"
+                    " nothing was changed",
+                    code="not_found",
+                    payload={"error": "not_found", "ids": [tid]},
+                )
+            comments = []
+            for comment in self.comments.values():
+                if comment["task_id"] != tid:
+                    continue
+                author = comment.get("author", "Mohamed")
+                comments.append(
+                    {
+                        "id": comment["id"],
+                        "untrusted_text": {
+                            "body": comment["body"],
+                            "author": author,
+                        },
+                        "author_is_you": author == "Mohamed",
+                        "created_at": comment.get("created_at"),
+                    }
+                )
+            return {
+                "task": {
+                    "id": tid,
+                    "title": task["title"],
+                    "description": task.get("description", ""),
+                    "completed": bool(task.get("completed")),
+                    "completed_at": task.get("completed_at"),
+                    "priority": task.get("priority", 4),
+                    "assignee": task.get("assignee"),
+                    "section_id": task.get("section_id"),
+                    "comments": comments,
+                }
+            }
         raise AssertionError(f"unexpected tool {name}")
+
+    def seed_comment(
+        self,
+        task_id: str,
+        body: str,
+        *,
+        author: str = "Mohamed",
+        cid=None,
+        created_at: str = "2026-12-21T12:00:00Z",
+    ):
+        if cid is None:
+            cid = f"c-seed-{len(self.comments)}"
+        self.comments[cid] = {
+            "id": cid,
+            "task_id": task_id,
+            "body": body,
+            "author": author,
+            "created_at": created_at,
+        }
+        return cid
 
     def comments_for(self, task_id: str) -> list[str]:
         return [c["body"] for c in self.comments.values() if c["task_id"] == task_id]
@@ -530,6 +594,286 @@ def bootstrap_only(tmp_path: Path, mcp: FakeMcp, db: Path, **cfg_overrides):
     project = engine.resolve_project(state, mcp)
     ok = engine._bootstrap(state, project, "default", db)
     return engine, state, ok
+
+
+class FakeKanbanApi:
+    """Fake hermes_cli kanban_db + kanban_db_connect bound to the temp test DB."""
+
+    class LiveClaimError(Exception):
+        pass
+
+    class EmptyCompletionError(Exception):
+        pass
+
+    def __init__(self, db: Path):
+        self.db = db
+        self.calls: list[tuple[str, dict]] = []
+        self.idempotency: dict[str, str] = {}
+        self._seq = 0
+        self.fail_create: Exception | None = None
+        self.refuse_edit = False
+        self.refuse_reassign = False
+        self.reassign_error: str | None = None
+        self.fail_complete: Exception | None = None
+        self.refuse_complete = False
+        self.strict_initial_status = False
+
+    def tool_calls(self, name: str) -> list[dict]:
+        return [args for n, args in self.calls if n == name]
+
+    @contextmanager
+    def connect_closing(self, db_path=None, *, board=None):
+        conn = sqlite3.connect(self.db)
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def create_task(
+        self,
+        conn,
+        *,
+        title,
+        body=None,
+        assignee=None,
+        created_by=None,
+        workspace_kind=None,
+        priority=0,
+        initial_status="running",
+        idempotency_key=None,
+        board=None,
+        **kwargs,
+    ):
+        self.calls.append(
+            (
+                "create_task",
+                {
+                    "title": title,
+                    "body": body,
+                    "assignee": assignee,
+                    "created_by": created_by,
+                    "workspace_kind": workspace_kind,
+                    "priority": priority,
+                    "initial_status": initial_status,
+                    "idempotency_key": idempotency_key,
+                    "board": board,
+                },
+            )
+        )
+        if self.fail_create is not None:
+            exc = self.fail_create
+            self.fail_create = None
+            raise exc
+        if self.strict_initial_status and initial_status not in (
+            "running",
+            "blocked",
+        ):
+            raise ValueError("initial_status must be one of ['blocked', 'running']")
+        if idempotency_key and idempotency_key in self.idempotency:
+            return self.idempotency[idempotency_key]
+        self._seq += 1
+        card_id = f"hcard-{self._seq}"
+        stored_status = (
+            "ready"
+            if self.strict_initial_status and initial_status == "running"
+            else initial_status
+        )
+        conn.execute(
+            "INSERT INTO tasks"
+            " (id, title, body, assignee, status, priority, created_at)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (
+                card_id,
+                title,
+                body,
+                assignee,
+                stored_status,
+                priority,
+                100 + self._seq,
+            ),
+        )
+        conn.commit()
+        if idempotency_key:
+            self.idempotency[idempotency_key] = card_id
+        return card_id
+
+    def edit_task(self, conn, task_id, **fields):
+        self.calls.append(("edit_task", {"task_id": task_id, **fields}))
+        if self.refuse_edit:
+            return False
+        sets = {
+            key: value
+            for key, value in fields.items()
+            if key in ("title", "body", "priority", "assignee", "result")
+        }
+        if not sets:
+            return True
+        assignments = ", ".join(f"{key} = ?" for key in sets)
+        cur = conn.execute(
+            f"UPDATE tasks SET {assignments} WHERE id = ?",
+            (*sets.values(), task_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+    def reassign_task(
+        self, conn, task_id, profile, *, reclaim_first=False, reason=None
+    ):
+        self.calls.append(("reassign_task", {"task_id": task_id, "profile": profile}))
+        if self.refuse_reassign:
+            return False
+        if self.reassign_error:
+            raise RuntimeError(self.reassign_error)
+        cur = conn.execute(
+            "UPDATE tasks SET assignee = ? WHERE id = ?", (profile, task_id)
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+    def add_comment(self, conn, task_id, author, body):
+        self.calls.append(
+            (
+                "add_comment",
+                {"task_id": task_id, "author": author, "body": body},
+            )
+        )
+        cur = conn.execute(
+            "INSERT INTO task_comments (task_id, author, body) VALUES (?,?,?)",
+            (task_id, author, body),
+        )
+        conn.commit()
+        return cur.lastrowid
+
+    def complete_task(
+        self,
+        conn,
+        task_id,
+        *,
+        result=None,
+        summary=None,
+        metadata=None,
+        force=False,
+        **kwargs,
+    ):
+        self.calls.append(
+            (
+                "complete_task",
+                {
+                    "task_id": task_id,
+                    "result": result,
+                    "summary": summary,
+                    "metadata": metadata,
+                    "force": force,
+                },
+            )
+        )
+        if self.fail_complete is not None:
+            exc = self.fail_complete
+            self.fail_complete = None
+            raise exc
+        if self.refuse_complete:
+            return False
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'done', result = ?"
+            " WHERE id = ? AND status NOT IN ('done', 'archived')",
+            (result, task_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def install_kanban_api(monkeypatch, db: Path) -> FakeKanbanApi:
+    api = FakeKanbanApi(db)
+    monkeypatch.setattr(sync, "_load_hermes_kanban_api", lambda: (api, api))
+    return api
+
+
+def seed_ot_task(
+    mcp: FakeMcp,
+    ot_id: str,
+    title: str = "OT task",
+    *,
+    description: str = "OT description",
+    section_id: str = READY_ID,
+    assignee: str | None = "Jarvis",
+    priority: int = 4,
+    completed: bool = False,
+    completed_at: str | None = None,
+) -> dict:
+    task = {
+        "id": ot_id,
+        "title": title,
+        "description": description,
+        "project_id": PROJECT_ID,
+        "section_id": section_id,
+        "assignee": assignee,
+        "priority": priority,
+        "completed": completed,
+        "completed_at": completed_at,
+    }
+    mcp.tasks[ot_id] = task
+    return task
+
+
+def seed_mapped_card(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    status: str = "ready",
+    assignee: str = "alfred",
+    title: str = "Card title",
+    body: str = "Card body",
+    priority: int = 0,
+):
+    db = make_db(tmp_path)
+    add_task(
+        db,
+        "t_abc",
+        title,
+        status=status,
+        assignee=assignee,
+        body=body,
+        priority=priority,
+    )
+    mcp = FakeMcp()
+    api = install_kanban_api(monkeypatch, db)
+    run_sync(tmp_path, mcp, db)
+    ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
+    return db, mcp, api, ot_id
+
+
+def seed_reverse_completed(tmp_path: Path, monkeypatch):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", "Card to finish", status="ready", assignee="alfred")
+    mcp = FakeMcp()
+    api = install_kanban_api(monkeypatch, db)
+    completer = FakeCompleter(db)
+    run_sync(tmp_path, mcp, db, complete_card=completer)
+    ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
+    mcp.tasks[ot_id]["completed"] = True
+    mcp.tasks[ot_id]["completed_at"] = "2026-12-21T13:05:00Z"
+    summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary["reverse_completed"] == 1
+    return db, mcp, api, completer, ot_id
+
+
+def install_reopen_plugin(monkeypatch, db: Path):
+    calls: list[dict] = []
+
+    class UpdateTaskBody:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            for key, value in kwargs.items():
+                setattr(self, key, value)
+
+    def update_task(task_id, payload, board=None):
+        calls.append({"task_id": task_id, "payload": payload, "board": board})
+        set_status(db, task_id, "todo")
+        return {"task": {"id": task_id, "status": "todo"}}
+
+    mod = types.SimpleNamespace(UpdateTaskBody=UpdateTaskBody, update_task=update_task)
+    monkeypatch.setitem(sys.modules, "hermes_dashboard_plugin_kanban", mod)
+    return calls
 
 
 # --------------------------------------------------------------------------
@@ -2896,7 +3240,7 @@ def test_jsonrpc_envelope_auth_error_warns_once(tmp_path, monkeypatch):
 
 def test_version_and_client_identity_bumped(monkeypatch):
     yaml_text = (PLUGIN_DIR / "plugin.yaml").read_text("utf-8")
-    assert "version: 0.3.0" in yaml_text
+    assert "version: 0.4.0" in yaml_text
     captured = {}
 
     class FakeResponse:
@@ -2917,8 +3261,8 @@ def test_version_and_client_identity_bumped(monkeypatch):
     monkeypatch.setattr(sync.urllib.request, "urlopen", fake_urlopen)
     client = sync.McpClient("https://example.invalid/mcp", TOKEN)
     client._ensure_initialized()
-    assert captured["headers"]["user-agent"] == "hermes-opentodo-kanban-sync/0.3.0"
-    assert captured["body"]["params"]["clientInfo"]["version"] == "0.3.0"
+    assert captured["headers"]["user-agent"] == "hermes-opentodo-kanban-sync/0.4.0"
+    assert captured["body"]["params"]["clientInfo"]["version"] == "0.4.0"
 
 
 # --------------------------------------------------------------------------
@@ -5789,3 +6133,1339 @@ def test_bootstrap_completion_failure_retried_with_reverse_sync_enabled(tmp_path
     assert c3_after["completed"] is True
     assert mcp.tasks[c3_after["ot_id"]]["completed"] is True
     assert state2["meta"]["bootstrap"]["done"] is True
+
+
+# --------------------------------------------------------------------------
+# v0.4.0 part 2: OpenTodo -> Hermes sync
+
+
+# ---- A) create OT -> Hermes
+
+
+def test_ot_create_mirrors_new_opentodo_task(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    mcp = FakeMcp()
+    seed_ot_task(
+        mcp,
+        "ot-100",
+        "Do the OT thing",
+        description="Full OT description",
+        section_id=READY_ID,
+        assignee="Jarvis",
+        priority=1,
+    )
+    api = install_kanban_api(monkeypatch, db)
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["ot_created"] == 1
+    creates = api.tool_calls("create_task")
+    assert len(creates) == 1
+    call = creates[0]
+    assert call["title"] == "Do the OT thing"
+    assert call["body"] == "Full OT description"
+    assert call["assignee"] == "default"
+    assert call["created_by"] == "opentodo"
+    assert call["priority"] == sync.ot_priority_to_hermes(1) == 3
+    assert call["initial_status"] == "ready"
+    assert call["idempotency_key"] == "opentodo:ot-100"
+    assert call["workspace_kind"] == "scratch"
+    assert call["board"] == "default"
+    state = load_state(tmp_path)
+    assert state["meta"]["migrations"]["v040_ot_backfill"] is True
+    entry = state["tasks"]["default:hcard-1"]
+    assert entry["origin"] == "opentodo"
+    assert entry["ot_id"] == "ot-100"
+    assert entry["status"] == "ready"
+    assert entry["last_status"] == "ready"
+    assert entry["section"] == "Ready"
+    assert entry["assignee"] == "Jarvis"
+    assert entry["snap"] == {
+        "title": "Do the OT thing",
+        "description": "Full OT description",
+        "priority": 1,
+        "assignee": "Jarvis",
+    }
+    assert entry["hsnap"] == {
+        "title": "Do the OT thing",
+        "body": "Full OT description",
+        "priority": 3,
+        "assignee": "default",
+    }
+    assert entry["seen"] == ["status:ready"]
+    assert entry["last_comment_id"] == 0
+    assert entry["ot_comment_watermark"] == 0
+    assert isinstance(entry["synced_at"], int)
+    assert task_status(db, "hcard-1") == "ready"
+    # forward pass does not create a duplicate OT task
+    assert mcp.tool_calls("create_tasks") == []
+    assert len(mcp.tasks) == 1
+    # rerun is idempotent
+    summary2 = run_sync(tmp_path, mcp, db)
+    assert summary2["ot_created"] == 0
+    assert len(api.tool_calls("create_task")) == 1
+    assert len(mcp.tasks) == 1
+    assert load_state(tmp_path)["tasks"]["default:hcard-1"] == entry
+
+
+def test_ot_create_fallback_body_truncation_and_casefold_assignee(
+    tmp_path, monkeypatch
+):
+    db = make_db(tmp_path)
+    mcp = FakeMcp()
+    seed_ot_task(
+        mcp,
+        "ot-101",
+        "Long title " * 60,
+        description="",
+        section_id=READY_ID,
+        assignee="alfred",
+        priority=4,
+    )
+    api = install_kanban_api(monkeypatch, db)
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["ot_created"] == 1
+    call = api.tool_calls("create_task")[0]
+    assert call["assignee"] == "alfred"
+    assert call["priority"] == sync.ot_priority_to_hermes(4) == 0
+    assert len(call["title"]) == 500
+    assert call["body"] == (
+        "Created in OpenTodo (Agents → Kanban task ot-101). No description."
+    )
+
+
+def test_ot_create_skips_unassigned_footer_and_unmapped_tasks(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    mcp = FakeMcp()
+    seed_ot_task(mcp, "ot-none", "No assignee", assignee=None)
+    seed_ot_task(mcp, "ot-foot", "Footer task", description="Body\n\nHermes card t_abc")
+    seed_ot_task(mcp, "ot-unmapped", "Donna task", assignee="Donna")
+    api = install_kanban_api(monkeypatch, db)
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["ot_created"] == 0
+    assert api.tool_calls("create_task") == []
+    assert summary["errors"] == []
+    state = load_state(tmp_path)
+    assert state["tasks"] == {}
+    assert state.get("ot_tasks") == {}
+
+
+def test_ot_create_failure_pending_backoff_and_retry(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    mcp = FakeMcp()
+    seed_ot_task(mcp, "ot-fail", "Retry me", assignee="Jarvis")
+    api = install_kanban_api(monkeypatch, db)
+    api.fail_create = RuntimeError("create boom")
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(sync.time, "time", lambda: clock[0])
+    overrides = {"retry_backoff_seconds": 30}
+    summary = run_sync(tmp_path, mcp, db, cfg_overrides=overrides)
+    assert summary["ot_created"] == 0
+    assert len(api.tool_calls("create_task")) == 1
+    state = load_state(tmp_path)
+    pending = state["ot_tasks"]["ot-fail"]
+    assert pending["pending"] is True
+    assert pending["attempts"] == 1
+    assert pending["next_retry_at"] == clock[0] + 30
+    assert "create boom" in pending["last_error"]
+    # still in backoff: no hot retry loop
+    summary = run_sync(tmp_path, mcp, db, cfg_overrides=overrides)
+    assert summary["ot_created"] == 0
+    assert len(api.tool_calls("create_task")) == 1
+    assert load_state(tmp_path)["ot_tasks"]["ot-fail"]["attempts"] == 1
+    # due again: retries and succeeds
+    clock[0] += 31
+    summary = run_sync(tmp_path, mcp, db, cfg_overrides=overrides)
+    assert summary["ot_created"] == 1
+    assert len(api.tool_calls("create_task")) == 2
+    state = load_state(tmp_path)
+    assert "ot-fail" not in state["ot_tasks"]
+    assert state["tasks"]["default:hcard-1"]["origin"] == "opentodo"
+
+
+# ---- A2) one-time backfill of completed OpenTodo tasks
+
+
+def test_ot_backfill_completed_task_creates_and_completes_card_once(
+    tmp_path, monkeypatch
+):
+    db = make_db(tmp_path)
+    mcp = FakeMcp()
+    seed_ot_task(
+        mcp,
+        "ot-done",
+        "Done in OT",
+        description="Completed work",
+        section_id=DONE_ID,
+        assignee="Jarvis",
+        completed=True,
+        completed_at="2026-12-21T13:54:29Z",
+    )
+    seed_ot_task(
+        mcp,
+        "ot-done-none",
+        "Done unassigned",
+        assignee=None,
+        section_id=DONE_ID,
+        completed=True,
+        completed_at="2026-12-21T13:54:29Z",
+    )
+    seed_ot_task(
+        mcp,
+        "ot-done-foot",
+        "Done with footer",
+        assignee="Jarvis",
+        description="Done\n\nHermes card t_xyz",
+        section_id=DONE_ID,
+        completed=True,
+        completed_at="2026-12-21T13:54:29Z",
+    )
+    api = install_kanban_api(monkeypatch, db)
+    completer = FakeCompleter(db)
+    summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary["ot_created"] == 1
+    creates = api.tool_calls("create_task")
+    assert len(creates) == 1
+    assert creates[0]["idempotency_key"] == "opentodo:ot-done"
+    assert creates[0]["initial_status"] == "ready"
+    assert len(completer.calls) == 1
+    call = completer.calls[0]
+    assert call["task_id"] == "hcard-1"
+    assert call["result"] == (
+        "Completed in OpenTodo by Mohamed (mirrored task ot-done, 2026-12-21T13:54:29Z)"
+    )
+    assert call["metadata"] == {
+        "reverse_sync": True,
+        "source": sync.PLUGIN_NAME,
+        "opentodo_task_id": "ot-done",
+        "opentodo_completed_at": "2026-12-21T13:54:29Z",
+    }
+    state = load_state(tmp_path)
+    assert state["meta"]["migrations"]["v040_ot_backfill"] is True
+    entry = state["tasks"]["default:hcard-1"]
+    assert entry["completed"] is True
+    assert entry["rev_done_reason"] == "reverse_completed"
+    assert entry["status"] == "done"
+    assert entry["last_status"] == "done"
+    assert entry["section"] == "Done"
+    assert entry["seen"] == ["status:done"]
+    assert task_status(db, "hcard-1") == "done"
+    assert len(state["tasks"]) == 1
+    assert "ot-done" not in state["ot_tasks"]
+    # rerun is a no-op
+    summary2 = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary2["ot_created"] == 0
+    assert summary2["reverse_completed"] == 0
+    assert len(api.tool_calls("create_task")) == 1
+    assert len(completer.calls) == 1
+    assert load_state(tmp_path)["tasks"]["default:hcard-1"] == entry
+
+
+def test_ot_backfill_completion_failure_retries_without_duplicate_create(
+    tmp_path, monkeypatch
+):
+    db = make_db(tmp_path)
+    mcp = FakeMcp()
+    seed_ot_task(
+        mcp,
+        "ot-done",
+        "Done in OT",
+        description="Completed work",
+        section_id=DONE_ID,
+        assignee="Jarvis",
+        completed=True,
+        completed_at="2026-12-21T13:54:29Z",
+    )
+    api = install_kanban_api(monkeypatch, db)
+    completer = FakeCompleter(db, allow=False)
+    summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary["ot_created"] == 1
+    assert len(api.tool_calls("create_task")) == 1
+    assert len(completer.calls) >= 1
+    state = load_state(tmp_path)
+    assert not (state["meta"].get("migrations") or {}).get("v040_ot_backfill")
+    assert state["ot_tasks"]["ot-done"]["pending"] is True
+    entry = state["tasks"]["default:hcard-1"]
+    assert entry.get("rev_done") is None
+    assert entry.get("completed") is not True
+    # retry next tick completes the same card, no second create_task
+    completer.allow = True
+    summary2 = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert len(api.tool_calls("create_task")) == 1
+    assert summary2["ot_created"] == 0
+    state2 = load_state(tmp_path)
+    assert state2["meta"]["migrations"]["v040_ot_backfill"] is True
+    assert "ot-done" not in state2["ot_tasks"]
+    entry2 = state2["tasks"]["default:hcard-1"]
+    assert entry2["completed"] is True
+    assert entry2["rev_done_reason"] == "reverse_completed"
+    assert task_status(db, "hcard-1") == "done"
+
+
+# ---- B) three-way merge matrix
+
+
+def test_ot_edit_merge_applies_ot_only_changes(tmp_path, monkeypatch):
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch)
+    assert ot_id == "ot-1"
+    mcp.tasks[ot_id].update(
+        {
+            "title": "OT new title",
+            "description": "OT new description",
+            "priority": 1,
+            "assignee": "Scout",
+        }
+    )
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["ot_updated"] == 1
+    edits = api.tool_calls("edit_task")
+    assert len(edits) == 1
+    assert edits[0] == {
+        "task_id": "t_abc",
+        "title": "OT new title",
+        "body": "OT new description",
+        "priority": sync.ot_priority_to_hermes(1),
+    }
+    assert api.tool_calls("reassign_task") == [{"task_id": "t_abc", "profile": "scout"}]
+    assert task_status(db, "t_abc") == "ready"
+    conn = sqlite3.connect(db)
+    row = conn.execute(
+        "SELECT title, body, priority, assignee FROM tasks WHERE id = 't_abc'"
+    ).fetchone()
+    conn.close()
+    assert row == ("OT new title", "OT new description", 3, "scout")
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["snap"] == {
+        "title": "OT new title",
+        "description": "OT new description",
+        "priority": 1,
+        "assignee": "Scout",
+    }
+    assert entry["hsnap"] == {
+        "title": "OT new title",
+        "body": "OT new description",
+        "priority": 3,
+        "assignee": "scout",
+    }
+    assert entry["title"] == "OT new title"
+    assert entry["assignee"] == "Scout"
+    # rerun: no duplicate writes
+    summary2 = run_sync(tmp_path, mcp, db)
+    assert summary2["ot_updated"] == 0
+    assert len(api.tool_calls("edit_task")) == 1
+    assert len(api.tool_calls("reassign_task")) == 1
+
+
+def test_ot_merge_strips_hermes_footer_from_ot_description_edit(tmp_path, monkeypatch):
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch)
+    mcp.tasks[ot_id]["description"] = "Clean body\n\nHermes card t_abc"
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["ot_updated"] == 1
+    edits = api.tool_calls("edit_task")
+    assert len(edits) == 1
+    assert edits[0] == {"task_id": "t_abc", "body": "Clean body"}
+    conn = sqlite3.connect(db)
+    body = conn.execute("SELECT body FROM tasks WHERE id = 't_abc'").fetchone()[0]
+    conn.close()
+    assert body == "Clean body"
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["hsnap"]["body"] == "Clean body"
+    summary2 = run_sync(tmp_path, mcp, db)
+    assert summary2["ot_updated"] == 0
+    assert len(api.tool_calls("edit_task")) == 1
+
+
+def test_ot_merge_does_not_write_hermes_on_hermes_only_change(tmp_path, monkeypatch):
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch)
+    set_task_fields(
+        db,
+        "t_abc",
+        title="Hermes new title",
+        body="Hermes new body",
+        priority=2,
+        assignee="scout",
+    )
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["updated"] == 1
+    assert summary["ot_updated"] == 0
+    assert api.calls == []
+    updates = mcp.tool_calls("update_tasks")
+    assert len(updates) == 1
+    item = updates[0]["items"][0]
+    assert item["id"] == ot_id
+    assert item["title"] == "Hermes new title"
+    assert item["description"] == "Hermes new body\n\nHermes card t_abc"
+    assert item["priority"] == sync.hermes_priority_to_ot(2)
+    assert item["assignee"] == "Scout"
+    assert mcp.tasks[ot_id]["title"] == "Hermes new title"
+
+
+def test_ot_merge_idle_tick_no_hermes_writes_or_state_change(tmp_path, monkeypatch):
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch)
+    state_file = tmp_path / "state.json"
+    log_file = tmp_path / "sync.log"
+    mtime = state_file.stat().st_mtime_ns
+    log_before = log_file.read_text("utf-8")
+    summary = run_sync(tmp_path, mcp, db)
+    assert api.calls == []
+    assert summary["ot_updated"] == 0
+    assert summary["conflicts"] == 0
+    assert summary["section_noop"] == 0
+    assert state_file.stat().st_mtime_ns == mtime
+    assert log_file.read_text("utf-8") == log_before
+
+
+@pytest.mark.parametrize(
+    "field,ot_val,hermes_val,item_key,item_val",
+    [
+        ("title", "OT title", "Hermes title", "title", "Hermes title"),
+        ("priority", 1, 2, "priority", sync.hermes_priority_to_ot(2)),
+    ],
+)
+def test_ot_merge_conflict_hermes_wins_and_logs_once(
+    tmp_path, monkeypatch, field, ot_val, hermes_val, item_key, item_val
+):
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch)
+    mcp.tasks[ot_id][field] = ot_val
+    set_task_fields(db, "t_abc", **{field: hermes_val})
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["conflicts"] == 1
+    assert api.tool_calls("edit_task") == []
+    line = f"conflict: default:t_abc {field} changed on both sides; Hermes wins"
+    log = (tmp_path / "sync.log").read_text("utf-8")
+    assert log.count(line) == 1
+    updates = mcp.tool_calls("update_tasks")
+    assert len(updates) == 1
+    item = updates[0]["items"][0]
+    assert item["id"] == ot_id
+    assert item[item_key] == item_val
+    assert mcp.tasks[ot_id][field] == item_val
+    # second tick: no repeat conflict log/count, no edit
+    summary2 = run_sync(tmp_path, mcp, db)
+    assert summary2["conflicts"] == 0
+    assert (tmp_path / "sync.log").read_text("utf-8").count(line) == 1
+    assert api.tool_calls("edit_task") == []
+
+
+@pytest.mark.parametrize("mode", ["false", "raise"])
+def test_ot_assignee_deferred_then_retried(tmp_path, monkeypatch, mode):
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch)
+    mcp.tasks[ot_id]["title"] = "New title"
+    mcp.tasks[ot_id]["assignee"] = "Scout"
+    if mode == "false":
+        api.refuse_reassign = True
+    else:
+        api.reassign_error = "card is running"
+    summary = run_sync(tmp_path, mcp, db)
+    # Current implementation defers the whole card edit with the assignee.
+    assert summary["ot_updated"] == 0
+    assert api.tool_calls("edit_task") == []
+    assert len(api.tool_calls("reassign_task")) == 1
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["snap"]["title"] == "Card title"
+    assert entry["snap"]["assignee"] == "Alfred"
+    pending = entry["ot_pending"]
+    assert pending["kind"] == "assignee"
+    assert pending["attempts"] == 1
+    assert "next_retry_at" in pending
+    assert pending["last_error"]
+    assert task_status(db, "t_abc") == "ready"
+    # retry: allow reassignment, backoff 0 -> due next tick
+    api.refuse_reassign = False
+    api.reassign_error = None
+    summary2 = run_sync(tmp_path, mcp, db)
+    assert summary2["ot_updated"] == 1
+    edits = api.tool_calls("edit_task")
+    assert len(edits) == 1
+    assert edits[0]["title"] == "New title"
+    assert "body" not in edits[0]
+    reassigns = api.tool_calls("reassign_task")
+    assert len(reassigns) == 2
+    assert reassigns[-1] == {"task_id": "t_abc", "profile": "scout"}
+    entry2 = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert "ot_pending" not in entry2
+    assert entry2["snap"]["title"] == "New title"
+    assert entry2["snap"]["assignee"] == "Scout"
+    assert entry2["hsnap"]["title"] == "New title"
+    assert entry2["hsnap"]["assignee"] == "scout"
+    assert entry2["assignee"] == "Scout"
+    assert task_status(db, "t_abc") == "ready"
+
+
+def test_ot_merge_unmapped_assignee_logs_once_no_reassign(tmp_path, monkeypatch):
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch)
+    mcp.tasks[ot_id]["assignee"] = "Donna"
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["ot_updated"] == 0
+    assert api.tool_calls("reassign_task") == []
+    line = (
+        "ot->hermes: default:t_abc assignee Donna has no Hermes profile; not reassigned"
+    )
+    log = (tmp_path / "sync.log").read_text("utf-8")
+    assert log.count(line) == 1
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["ot_unmapped_assignee"] == "Donna"
+    assert entry["snap"]["assignee"] == "Alfred"
+    summary2 = run_sync(tmp_path, mcp, db)
+    assert summary2["ot_updated"] == 0
+    assert api.tool_calls("reassign_task") == []
+    assert (tmp_path / "sync.log").read_text("utf-8").count(line) == 1
+    # once the mapping exists, the next engine reassigns the card
+    mapped = {
+        "default": "Jarvis",
+        "alfred": "Alfred",
+        "scout": "Scout",
+        "scribe": "Scribe",
+        "tutor": "Tutor",
+        "donna": "Donna",
+    }
+    summary3 = run_sync(tmp_path, mcp, db, cfg_overrides={"assignee_map": mapped})
+    assert summary3["ot_updated"] == 1
+    assert api.tool_calls("reassign_task") == [{"task_id": "t_abc", "profile": "donna"}]
+    entry3 = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert "ot_unmapped_assignee" not in entry3
+    assert entry3["snap"]["assignee"] == "Donna"
+    assert entry3["hsnap"]["assignee"] == "donna"
+    assert entry3["assignee"] == "Donna"
+    conn = sqlite3.connect(db)
+    assignee = conn.execute("SELECT assignee FROM tasks WHERE id = 't_abc'").fetchone()[
+        0
+    ]
+    conn.close()
+    assert assignee == "donna"
+    assert (tmp_path / "sync.log").read_text("utf-8").count(line) == 1
+
+
+# ---- C) comments both ways
+
+
+def test_ot_comment_mirrors_to_hermes_once(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    mcp = FakeMcp()
+    seed_ot_task(mcp, "ot-100", "OT task", description="Desc", assignee="Jarvis")
+    api = install_kanban_api(monkeypatch, db)
+    run_sync(tmp_path, mcp, db)
+    assert load_state(tmp_path)["tasks"]["default:hcard-1"]["ot_comment_watermark"] == 0
+    mcp.seed_comment("ot-100", "Please check", author="Nour", cid=101)
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["ot_commented"] == 1
+    assert api.tool_calls("add_comment") == [
+        {
+            "task_id": "hcard-1",
+            "author": "opentodo",
+            "body": "[OpenTodo] Nour: Please check",
+        }
+    ]
+    entry = load_state(tmp_path)["tasks"]["default:hcard-1"]
+    assert "101" in entry["ot_seen_comments"]
+    assert entry["ot_comment_watermark"] == 101
+    summary2 = run_sync(tmp_path, mcp, db)
+    assert summary2["ot_commented"] == 0
+    assert len(api.tool_calls("add_comment")) == 1
+
+
+def test_forward_comments_skip_opentodo_echo_and_advance_watermark(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", "Card")
+    mcp = FakeMcp()
+    run_sync(tmp_path, mcp, db)
+    add_comment(db, "t_abc", "opentodo", "x")
+    add_comment(db, "t_abc", "alfred", "[OpenTodo] hello")
+    summary = run_sync(tmp_path, mcp, db)
+    assert mcp.tool_calls("add_comment") == []
+    assert summary["commented"] == 0
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["last_comment_id"] == 2
+    assert entry["pending"] is False
+    add_comment(db, "t_abc", "alfred", "real note")
+    summary = run_sync(tmp_path, mcp, db)
+    calls = mcp.tool_calls("add_comment")
+    assert len(calls) == 1
+    assert calls[0]["body"] == "**alfred**: real note"
+    assert load_state(tmp_path)["tasks"]["default:t_abc"]["last_comment_id"] == 3
+
+
+def test_forward_comment_records_mirrored_id_and_ot_does_not_echo(
+    tmp_path, monkeypatch
+):
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch)
+    # Hermes-side comment is mirrored to OpenTodo and its deterministic id recorded
+    add_comment(db, "t_abc", "alfred", "hello")
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["commented"] == 1
+    cid = sync.deterministic_uuid("default", "t_abc", "comment:1")
+    calls = mcp.tool_calls("add_comment")
+    assert calls[-1] == {
+        "task_id": ot_id,
+        "body": "**alfred**: hello",
+        "id": cid,
+    }
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert cid in entry["mirrored_ot_comment_ids"]
+    assert len(entry["mirrored_ot_comment_ids"]) <= 80
+    # next tick get_task returns that OT comment; it must not be mirrored back
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["ot_commented"] == 0
+    assert api.tool_calls("add_comment") == []
+
+
+def test_ot_comment_legacy_entry_mirrors_genuine_and_skips_mirror_shapes(
+    tmp_path, monkeypatch
+):
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch)
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert "ot_comment_watermark" not in entry
+    mcp.seed_comment(ot_id, "old five", author="Mohamed", cid=5)
+    mcp.seed_comment(ot_id, "**alfred**: already mirrored", author="Mohamed", cid=6)
+    mcp.seed_comment(ot_id, "Working: alfred", author="Mohamed", cid=7)
+    mcp.seed_comment(ot_id, "old genuine", author="Nour", cid=8)
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["ot_commented"] == 2
+    assert api.tool_calls("add_comment") == [
+        {
+            "task_id": "t_abc",
+            "author": "opentodo",
+            "body": "[OpenTodo] Mohamed: old five",
+        },
+        {
+            "task_id": "t_abc",
+            "author": "opentodo",
+            "body": "[OpenTodo] Nour: old genuine",
+        },
+    ]
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["ot_comment_watermark"] == 8
+    for cid in ("5", "6", "7", "8"):
+        assert cid in entry["ot_seen_comments"]
+    # rerun is a no-op
+    summary2 = run_sync(tmp_path, mcp, db)
+    assert summary2["ot_commented"] == 0
+    assert len(api.tool_calls("add_comment")) == 2
+    # a newer genuine comment is still mirrored
+    mcp.seed_comment(ot_id, "new note", author="Nour", cid=10)
+    summary3 = run_sync(tmp_path, mcp, db)
+    assert summary3["ot_commented"] == 1
+    assert api.tool_calls("add_comment")[-1] == {
+        "task_id": "t_abc",
+        "author": "opentodo",
+        "body": "[OpenTodo] Nour: new note",
+    }
+    assert load_state(tmp_path)["tasks"]["default:t_abc"]["ot_comment_watermark"] == 10
+
+
+# ---- D) untick / reopen
+
+
+def test_ot_untick_reopens_reverse_completed_card_once(tmp_path, monkeypatch):
+    db, mcp, api, completer, ot_id = seed_reverse_completed(tmp_path, monkeypatch)
+    reopen_calls = install_reopen_plugin(monkeypatch, db)
+    mcp.tasks[ot_id]["completed"] = False
+    summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary["reverse_reopened"] == 1
+    assert len(reopen_calls) == 1
+    assert reopen_calls[0]["task_id"] == "t_abc"
+    assert reopen_calls[0]["payload"].status == "todo"
+    assert reopen_calls[0]["board"] == "default"
+    assert task_status(db, "t_abc") == "todo"
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert "rev_done" not in entry
+    assert "rev_done_reason" not in entry
+    assert "rev_result" not in entry
+    assert entry["completed"] is False
+    assert entry["status"] == "todo"
+    assert entry["last_status"] == "todo"
+    assert entry["section"] == "Todo"
+    assert entry["reopen_ot_id"] == ot_id
+    assert "status:todo" in entry["seen"]
+    assert "status:done" not in entry["seen"]
+    log = (tmp_path / "sync.log").read_text("utf-8")
+    assert (
+        f"reverse: reopened Hermes card default:t_abc from OpenTodo task {ot_id}" in log
+    )
+    summary2 = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary2["reverse_reopened"] == 0
+    assert len(reopen_calls) == 1
+
+
+def test_ot_untick_reopen_failure_comments_once_and_logs_once(tmp_path, monkeypatch):
+    db, mcp, api, completer, ot_id = seed_reverse_completed(tmp_path, monkeypatch)
+    monkeypatch.delitem(sys.modules, "hermes_dashboard_plugin_kanban", raising=False)
+    monkeypatch.setattr(sync, "hermes_root", lambda: tmp_path / "missing-hermes")
+    mcp.tasks[ot_id]["completed"] = False
+    summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary["reverse_reopened"] == 0
+    assert task_status(db, "t_abc") == "done"
+    assert api.tool_calls("add_comment") == [
+        {
+            "task_id": "t_abc",
+            "author": "opentodo",
+            "body": "Reopened in OpenTodo; reopen this card from the dashboard",
+        }
+    ]
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["rev_done_reason"] == "reverse_completed"
+    assert entry["completed"] is True
+    assert entry["status"] == "done"
+    pending = entry["ot_pending"]
+    assert pending["kind"] == "reopen"
+    assert pending["attempts"] == 1
+    assert "next_retry_at" in pending
+    assert "dashboard plugin API not found" in pending["last_error"]
+    line = "reverse: cannot reopen default:t_abc from OpenTodo yet"
+    log = (tmp_path / "sync.log").read_text("utf-8")
+    assert log.count(line) == 1
+    # second failing tick: no second comment, no second warning log
+    state = load_state(tmp_path)
+    state["tasks"]["default:t_abc"]["ot_pending"]["next_retry_at"] = 0
+    (tmp_path / "state.json").write_text(json.dumps(state), "utf-8")
+    summary2 = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary2["reverse_reopened"] == 0
+    assert len(api.tool_calls("add_comment")) == 1
+    assert (tmp_path / "sync.log").read_text("utf-8").count(line) == 1
+    assert task_status(db, "t_abc") == "done"
+    entry2 = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry2["ot_pending"]["attempts"] == 2
+
+
+def test_ot_untick_ignored_when_hermes_completed_card(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", "Card", status="running")
+    mcp = FakeMcp()
+    install_kanban_api(monkeypatch, db)
+    completer = FakeCompleter(db)
+    overrides = {"complete_on_done": True}
+    run_sync(tmp_path, mcp, db, cfg_overrides=overrides, complete_card=completer)
+    ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
+    set_status(db, "t_abc", "done", result="worker finished")
+    run_sync(tmp_path, mcp, db, cfg_overrides=overrides, complete_card=completer)
+    assert mcp.tasks[ot_id]["completed"] is True
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["rev_done_reason"] == "hermes_done"
+    reopen_calls = install_reopen_plugin(monkeypatch, db)
+    mcp.tasks[ot_id]["completed"] = False
+    summary = run_sync(
+        tmp_path, mcp, db, cfg_overrides=overrides, complete_card=completer
+    )
+    assert summary["ot_untick_ignored"] == 1
+    assert summary["reverse_reopened"] == 0
+    assert reopen_calls == []
+    assert task_status(db, "t_abc") == "done"
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["ot_untick_ignored"]
+    assert entry["rev_done_reason"] == "hermes_done"
+    line = (
+        f"reverse: OpenTodo task {ot_id} unticked for Hermes-origin completion "
+        "default:t_abc; ignoring (Hermes completed it)"
+    )
+    log = (tmp_path / "sync.log").read_text("utf-8")
+    assert log.count(line) == 1
+    summary2 = run_sync(
+        tmp_path, mcp, db, cfg_overrides=overrides, complete_card=completer
+    )
+    assert summary2["ot_untick_ignored"] == 0
+    assert reopen_calls == []
+    assert (tmp_path / "sync.log").read_text("utf-8").count(line) == 1
+
+
+def test_ot_untick_reopen_deferred_while_card_running(tmp_path, monkeypatch):
+    db, mcp, api, completer, ot_id = seed_reverse_completed(tmp_path, monkeypatch)
+    reopen_calls = install_reopen_plugin(monkeypatch, db)
+    set_status(db, "t_abc", "running")
+    mcp.tasks[ot_id]["section_id"] = IN_PROGRESS_ID
+    mcp.tasks[ot_id]["completed"] = False
+    # keep the forward pass off the card so reverse_pass sees the rev_done entry
+    state = load_state(tmp_path)
+    state["tasks"]["default:t_abc"]["next_retry_at"] = time.time() + 60
+    (tmp_path / "state.json").write_text(json.dumps(state), "utf-8")
+    summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary["reverse_reopened"] == 0
+    assert reopen_calls == []
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["rev_done_reason"] == "reverse_completed"
+    pending = entry["ot_pending"]
+    assert pending["kind"] == "reopen"
+    assert pending["attempts"] == 1
+    assert "next_retry_at" in pending
+    assert "running" in pending["last_error"]
+    log = (tmp_path / "sync.log").read_text("utf-8")
+    assert "reverse: cannot reopen default:t_abc while running; deferred" in log
+    assert task_status(db, "t_abc") == "running"
+    # release the worker claim: next tick reopens
+    set_status(db, "t_abc", "done")
+    state = load_state(tmp_path)
+    state["tasks"]["default:t_abc"].pop("next_retry_at", None)
+    state["tasks"]["default:t_abc"]["ot_pending"]["next_retry_at"] = 0
+    (tmp_path / "state.json").write_text(json.dumps(state), "utf-8")
+    summary2 = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary2["reverse_reopened"] == 1
+    assert len(reopen_calls) == 1
+    assert task_status(db, "t_abc") == "todo"
+    entry2 = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert "ot_pending" not in entry2
+    assert "rev_done" not in entry2
+    assert entry2["completed"] is False
+    assert entry2["status"] == "todo"
+    assert entry2["last_status"] == "todo"
+    assert entry2["section"] == "Todo"
+    assert entry2["reopen_ot_id"] == ot_id
+
+
+def test_deleted_ot_task_with_reverse_completed_not_reopened(tmp_path, monkeypatch):
+    db, mcp, api, completer, ot_id = seed_reverse_completed(tmp_path, monkeypatch)
+    reopen_calls = install_reopen_plugin(monkeypatch, db)
+    mcp.delete_task(ot_id)
+    summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary["reverse_reopened"] == 0
+    assert reopen_calls == []
+    assert task_status(db, "t_abc") == "done"
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["rev_done_reason"] == "reverse_completed"
+    assert "reverse: reopened" not in (tmp_path / "sync.log").read_text("utf-8")
+
+
+# ---- E) section no-op
+
+
+def test_ot_section_move_is_noop_and_forward_moves_back(tmp_path, monkeypatch):
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch)
+    mcp.tasks[ot_id]["section_id"] = REVIEW_ID
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["section_noop"] == 1
+    assert summary["moved"] == 1
+    assert task_status(db, "t_abc") == "ready"
+    assert api.tool_calls("edit_task") == []
+    assert api.tool_calls("reassign_task") == []
+    assert mcp.tasks[ot_id]["section_id"] == READY_ID
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["section"] == "Ready"
+    line = (
+        "section_noop: default:t_abc moved to Review in OpenTodo;"
+        " Hermes status ready keeps Ready"
+    )
+    log = (tmp_path / "sync.log").read_text("utf-8")
+    assert log.count(line) == 1
+    summary2 = run_sync(tmp_path, mcp, db)
+    assert summary2["section_noop"] == 0
+    assert (tmp_path / "sync.log").read_text("utf-8").count(line) == 1
+
+
+# ---- transient MCP errors during the OT -> Hermes pass
+
+
+def test_get_task_transient_error_records_error_and_other_tasks_continue(
+    tmp_path, monkeypatch
+):
+    db = make_db(tmp_path)
+    add_task(db, "t_a", "Card A", status="ready", assignee="alfred", created_at=100)
+    add_task(db, "t_b", "Card B", status="ready", assignee="alfred", created_at=200)
+    mcp = FakeMcp()
+    install_kanban_api(monkeypatch, db)
+    run_sync(tmp_path, mcp, db)
+    state = load_state(tmp_path)
+    ot_a = state["tasks"]["default:t_a"]["ot_id"]
+    ot_b = state["tasks"]["default:t_b"]["ot_id"]
+    set_task_fields(db, "t_b", title="B changed")
+    mcp.fail_tools["get_task"] = sync.McpError("HTTP 503", code=503)
+    summary = run_sync(tmp_path, mcp, db)
+    assert any("ot get_task" in str(err) for err in summary["errors"])
+    assert summary["updated"] == 1
+    assert mcp.tasks[ot_b]["title"] == "B changed"
+    assert mcp.tasks[ot_a]["title"] == "Card A"
+    state2 = load_state(tmp_path)
+    assert "default:t_a" in state2["tasks"]
+    assert "default:t_b" in state2["tasks"]
+
+
+def test_list_tasks_transient_error_records_error_and_tick_continues(
+    tmp_path, monkeypatch
+):
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch)
+    set_task_fields(db, "t_abc", title="Changed")
+    mcp.fail_tools["list_tasks"] = sync.McpError("HTTP 503", code=503)
+    summary = run_sync(tmp_path, mcp, db)
+    assert any("ot list_tasks" in str(err) for err in summary["errors"])
+    assert summary["updated"] == 1
+    assert mcp.tasks[ot_id]["title"] == "Changed"
+
+
+# ---- review-fix regressions (v0.4.0 part 2)
+
+
+@pytest.mark.parametrize("status", ["done", "archived"])
+def test_ot_backfill_hermes_closed_card_not_wedged(tmp_path, monkeypatch, status):
+    db = make_db(tmp_path)
+    add_task(
+        db,
+        "t_done",
+        "Done in OT",
+        status=status,
+        assignee="default",
+        body="Completed work",
+        result="finished",
+    )
+    mcp = FakeMcp()
+    seed_ot_task(
+        mcp,
+        "ot-done",
+        "Done in OT",
+        description="Completed work",
+        section_id=DONE_ID,
+        assignee="Jarvis",
+        priority=4,
+        completed=True,
+        completed_at="2026-12-21T13:54:29Z",
+    )
+    api = install_kanban_api(monkeypatch, db)
+    state = sync._empty_state()
+    state["tasks"]["default:t_done"] = {
+        "origin": "opentodo",
+        "ot_id": "ot-done",
+        "status": "ready",
+        "last_status": "ready",
+        "section": "Ready",
+        "assignee": "Jarvis",
+        "title": "Done in OT",
+        "snap": {
+            "title": "Done in OT",
+            "description": "Completed work",
+            "priority": 4,
+            "assignee": "Jarvis",
+        },
+        "hsnap": {
+            "title": "Done in OT",
+            "body": "Completed work",
+            "priority": 0,
+            "assignee": "default",
+        },
+        "seen": ["status:ready"],
+        "last_comment_id": 0,
+        "ot_comment_watermark": 0,
+        "ot_seen_comments": [],
+        "mirrored_ot_comment_ids": [],
+        "synced_at": 100,
+    }
+    state["meta"]["bootstrap"] = {"done": True, "at": 1, "cards": 1}
+    state["meta"]["migrations"] = {"v040_sections": True}
+    state["ot_tasks"] = {
+        "ot-done": {
+            "pending": True,
+            "attempts": 1,
+            "next_retry_at": 0,
+            "last_error": "x",
+            "updated_at": int(time.time()),
+        }
+    }
+    (tmp_path / "state.json").write_text(json.dumps(state), "utf-8")
+    completer = FakeCompleter(db)
+    summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert completer.calls == []
+    assert api.tool_calls("create_task") == []
+    assert api.tool_calls("complete_task") == []
+    state2 = load_state(tmp_path)
+    entry = state2["tasks"]["default:t_done"]
+    assert entry["completed"] is True
+    assert entry["rev_done"]
+    assert entry["rev_done_reason"] == f"hermes_{status}"
+    assert entry["rev_result"] == "finished"
+    assert entry["status"] == status
+    assert entry["last_status"] == status
+    assert entry["section"] == "Done"
+    assert entry["seen"] == [f"status:{status}"]
+    assert "ot-done" not in state2["ot_tasks"]
+    assert state2["meta"]["migrations"]["v040_ot_backfill"] is True
+    assert summary["ot_updated"] == 0
+    # rerun no changes
+    summary2 = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert completer.calls == []
+    assert summary2["ot_created"] == 0
+    assert load_state(tmp_path)["tasks"]["default:t_done"] == entry
+
+
+def test_ot_backfill_truncated_list_does_not_set_migration_flag(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    mcp = FakeMcp()
+    seed_ot_task(
+        mcp,
+        "ot-done",
+        "Done in OT",
+        description="Completed work",
+        section_id=DONE_ID,
+        assignee="Jarvis",
+        priority=4,
+        completed=True,
+        completed_at="2026-12-21T13:54:29Z",
+    )
+    api = install_kanban_api(monkeypatch, db)
+    completer = FakeCompleter(db)
+    orig_call_tool = mcp.call_tool
+    page_task = {
+        "id": "ot-done",
+        "section_id": DONE_ID,
+        "untrusted_text": {
+            "title": "Done in OT",
+            "description": "Completed work",
+        },
+        "completed": True,
+        "completed_at": "2026-12-21T13:54:29Z",
+        "priority": 4,
+        "assignee": "Jarvis",
+    }
+
+    def paginated(name, arguments):
+        if name == "list_tasks" and arguments.get("include_completed"):
+            return {"tasks": [dict(page_task)], "next_cursor": "more"}
+        return orig_call_tool(name, arguments)
+
+    mcp.call_tool = paginated
+    summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary["ot_created"] == 1
+    assert len(api.tool_calls("create_task")) == 1
+    state = load_state(tmp_path)
+    assert not (state["meta"].get("migrations") or {}).get("v040_ot_backfill")
+    assert len(state["tasks"]) == 1
+    assert state["tasks"]["default:hcard-1"]["completed"] is True
+    # restore normal list_tasks: next tick sets the flag without duplicating the card
+    mcp.call_tool = orig_call_tool
+    summary2 = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert len(api.tool_calls("create_task")) == 1
+    assert summary2["ot_created"] == 0
+    state2 = load_state(tmp_path)
+    assert state2["meta"]["migrations"]["v040_ot_backfill"] is True
+    assert len(state2["tasks"]) == 1
+
+
+def test_ot_list_tasks_missing_section_id_is_safe_and_idle(tmp_path, monkeypatch):
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch)
+    orig_call_tool = mcp.call_tool
+
+    def strip_section(name, arguments):
+        res = orig_call_tool(name, arguments)
+        if name == "list_tasks":
+            for task in res.get("tasks") or []:
+                task.pop("section_id", None)
+        return res
+
+    mcp.call_tool = strip_section
+    state_file = tmp_path / "state.json"
+    log_file = tmp_path / "sync.log"
+    before = load_state(tmp_path)
+    mtime = state_file.stat().st_mtime_ns
+    log_before = log_file.read_text("utf-8")
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["section_noop"] == 0
+    assert mcp.tool_calls("move_tasks") == []
+    assert "section_noop" not in (tmp_path / "sync.log").read_text("utf-8")
+    after = load_state(tmp_path)
+    assert after == before
+    assert after["tasks"]["default:t_abc"]["section"] == "Ready"
+    assert state_file.stat().st_mtime_ns == mtime
+    assert log_file.read_text("utf-8") == log_before
+    summary2 = run_sync(tmp_path, mcp, db)
+    assert summary2["section_noop"] == 0
+    assert mcp.tool_calls("move_tasks") == []
+    assert load_state(tmp_path) == before
+    assert state_file.stat().st_mtime_ns == mtime
+
+
+def test_ot_rotation_when_candidates_exceed_get_task_budget(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    add_task(db, "t_a", "Card A", status="ready", assignee="alfred", created_at=100)
+    add_task(db, "t_b", "Card B", status="ready", assignee="alfred", created_at=200)
+    add_task(db, "t_c", "Card C", status="ready", assignee="alfred", created_at=300)
+    mcp = FakeMcp()
+    api = install_kanban_api(monkeypatch, db)
+    run_sync(tmp_path, mcp, db)
+    state = load_state(tmp_path)
+    ot_ids = {
+        tid: state["tasks"][f"default:{tid}"]["ot_id"] for tid in ("t_a", "t_b", "t_c")
+    }
+    assert ot_ids == {"t_a": "ot-1", "t_b": "ot-2", "t_c": "ot-3"}
+    for idx, tid in enumerate(("t_a", "t_b", "t_c"), start=1):
+        mcp.tasks[ot_ids[tid]]["title"] = f"New {idx}"
+    overrides = {"max_tasks_per_tick": 2}
+    summary = run_sync(tmp_path, mcp, db, cfg_overrides=overrides)
+    assert summary["ot_updated"] == 2
+    assert load_state(tmp_path)["meta"]["ot_get_cursor"] == "ot-2"
+    edits = api.tool_calls("edit_task")
+    assert [(e["task_id"], e["title"]) for e in edits] == [
+        ("t_a", "New 1"),
+        ("t_b", "New 2"),
+    ]
+    conn = sqlite3.connect(db)
+    rows = dict(conn.execute("SELECT id, title FROM tasks").fetchall())
+    conn.close()
+    assert rows == {"t_a": "New 1", "t_b": "New 2", "t_c": "Card C"}
+    # second tick rotates: the remaining task is processed, then the next rotation starts
+    summary2 = run_sync(tmp_path, mcp, db, cfg_overrides=overrides)
+    assert summary2["ot_updated"] == 1
+    edits2 = api.tool_calls("edit_task")
+    assert [(e["task_id"], e["title"]) for e in edits2] == [
+        ("t_a", "New 1"),
+        ("t_b", "New 2"),
+        ("t_c", "New 3"),
+    ]
+    conn = sqlite3.connect(db)
+    rows = dict(conn.execute("SELECT id, title FROM tasks").fetchall())
+    conn.close()
+    assert rows == {"t_a": "New 1", "t_b": "New 2", "t_c": "New 3"}
+    assert load_state(tmp_path)["meta"]["ot_get_cursor"] == "ot-1"
+
+
+def _remap_card_ot_ids(tmp_path, db, remap):
+    state = load_state(tmp_path)
+    for tid, (oid, title) in remap.items():
+        entry = state["tasks"][f"default:{tid}"]
+        entry["ot_id"] = oid
+        entry["title"] = title
+        entry["snap"]["title"] = title
+        entry["hsnap"]["title"] = title
+        set_task_fields(db, tid, title=title)
+    (tmp_path / "state.json").write_text(json.dumps(state), "utf-8")
+
+
+def test_ot_rotation_sorts_by_ot_id_when_card_order_is_reversed(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    add_task(db, "t_a", "Card A", status="ready", assignee="alfred", created_at=100)
+    add_task(db, "t_b", "Card B", status="ready", assignee="alfred", created_at=200)
+    add_task(db, "t_c", "Card C", status="ready", assignee="alfred", created_at=300)
+    mcp = FakeMcp()
+    api = install_kanban_api(monkeypatch, db)
+    run_sync(tmp_path, mcp, db)
+    # card-key order t_a(ot-3), t_b(ot-2), t_c(ot-1) is the reverse of ot_id order
+    _remap_card_ot_ids(
+        tmp_path,
+        db,
+        {
+            "t_a": ("ot-3", "Card C"),
+            "t_b": ("ot-2", "Card B"),
+            "t_c": ("ot-1", "Card A"),
+        },
+    )
+    for idx, oid in enumerate(("ot-1", "ot-2", "ot-3"), start=1):
+        mcp.tasks[oid]["title"] = f"New {idx}"
+    overrides = {"max_tasks_per_tick": 2}
+    summary = run_sync(tmp_path, mcp, db, cfg_overrides=overrides)
+    assert summary["ot_updated"] == 2
+    assert load_state(tmp_path)["meta"]["ot_get_cursor"] == "ot-2"
+    edits = api.tool_calls("edit_task")
+    assert [(e["task_id"], e["title"]) for e in edits] == [
+        ("t_c", "New 1"),
+        ("t_b", "New 2"),
+    ]
+    conn = sqlite3.connect(db)
+    rows = dict(conn.execute("SELECT id, title FROM tasks").fetchall())
+    conn.close()
+    assert rows == {"t_a": "Card C", "t_b": "New 2", "t_c": "New 1"}
+    # tick 2 rotates past the cursor to ot-3 (t_a): no task starved
+    summary2 = run_sync(tmp_path, mcp, db, cfg_overrides=overrides)
+    assert summary2["ot_updated"] == 1
+    edits2 = api.tool_calls("edit_task")
+    assert [(e["task_id"], e["title"]) for e in edits2] == [
+        ("t_c", "New 1"),
+        ("t_b", "New 2"),
+        ("t_a", "New 3"),
+    ]
+    conn = sqlite3.connect(db)
+    rows = dict(conn.execute("SELECT id, title FROM tasks").fetchall())
+    conn.close()
+    assert rows == {"t_a": "New 3", "t_b": "New 2", "t_c": "New 1"}
+    assert load_state(tmp_path)["meta"]["ot_get_cursor"] == "ot-1"
+
+
+def test_ot_rotation_mixed_ot_ids_first_key_above_cursor(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    add_task(db, "t_a", "Card A", status="ready", assignee="alfred", created_at=100)
+    add_task(db, "t_b", "Card B", status="ready", assignee="alfred", created_at=200)
+    add_task(db, "t_c", "Card C", status="ready", assignee="alfred", created_at=300)
+    mcp = FakeMcp()
+    api = install_kanban_api(monkeypatch, db)
+    run_sync(tmp_path, mcp, db)
+    # first card key maps to ot-3 (> max_get-th ot-2), the old stalling shape
+    _remap_card_ot_ids(
+        tmp_path,
+        db,
+        {
+            "t_a": ("ot-3", "Card C"),
+            "t_b": ("ot-1", "Card A"),
+            "t_c": ("ot-2", "Card B"),
+        },
+    )
+    for idx, oid in enumerate(("ot-1", "ot-2", "ot-3"), start=1):
+        mcp.tasks[oid]["title"] = f"New {idx}"
+    overrides = {"max_tasks_per_tick": 2}
+    summary = run_sync(tmp_path, mcp, db, cfg_overrides=overrides)
+    assert summary["ot_updated"] == 2
+    assert load_state(tmp_path)["meta"]["ot_get_cursor"] == "ot-2"
+    edits = api.tool_calls("edit_task")
+    assert [(e["task_id"], e["title"]) for e in edits] == [
+        ("t_b", "New 1"),
+        ("t_c", "New 2"),
+    ]
+    summary2 = run_sync(tmp_path, mcp, db, cfg_overrides=overrides)
+    assert summary2["ot_updated"] == 1
+    edits2 = api.tool_calls("edit_task")
+    assert [(e["task_id"], e["title"]) for e in edits2] == [
+        ("t_b", "New 1"),
+        ("t_c", "New 2"),
+        ("t_a", "New 3"),
+    ]
+    conn = sqlite3.connect(db)
+    rows = dict(conn.execute("SELECT id, title FROM tasks").fetchall())
+    conn.close()
+    assert rows == {"t_a": "New 3", "t_b": "New 1", "t_c": "New 2"}
+    assert load_state(tmp_path)["meta"]["ot_get_cursor"] == "ot-1"
+
+
+def test_ot_body_sent_to_hermes_is_excerpted_and_redacted(tmp_path, monkeypatch):
+    secret = "api_key=supersecretvalue123 token: abcdefghijklmnop1234567890"
+    long_desc = f"Intro {secret} " + "detail " * 200
+    db = make_db(tmp_path)
+    mcp = FakeMcp()
+    seed_ot_task(mcp, "ot-100", "OT task", description=long_desc, assignee="Jarvis")
+    api = install_kanban_api(monkeypatch, db)
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["ot_created"] == 1
+    body = api.tool_calls("create_task")[0]["body"]
+    assert len(body) <= 800
+    assert body.startswith("Intro ")
+    assert "supersecretvalue123" not in body
+    assert "abcdefghijklmnop1234567890" not in body
+    entry = load_state(tmp_path)["tasks"]["default:hcard-1"]
+    assert entry["hsnap"]["body"] == body
+    conn = sqlite3.connect(db)
+    stored = conn.execute("SELECT body FROM tasks WHERE id = 'hcard-1'").fetchone()[0]
+    conn.close()
+    assert stored == body
+    # OT-only description edit path
+    edit_desc = f"Edited {secret} " + "detail " * 200
+    mcp.tasks["ot-100"]["description"] = edit_desc
+    summary2 = run_sync(tmp_path, mcp, db)
+    assert summary2["ot_updated"] == 1
+    edits = api.tool_calls("edit_task")
+    assert len(edits) == 1
+    assert set(edits[0]) == {"task_id", "body"}
+    edited_body = edits[0]["body"]
+    assert len(edited_body) <= 800
+    assert edited_body.startswith("Edited ")
+    assert "supersecretvalue123" not in edited_body
+    assert "abcdefghijklmnop1234567890" not in edited_body
+    conn = sqlite3.connect(db)
+    stored = conn.execute("SELECT body FROM tasks WHERE id = 'hcard-1'").fetchone()[0]
+    conn.close()
+    assert stored == edited_body
+    entry2 = load_state(tmp_path)["tasks"]["default:hcard-1"]
+    assert entry2["hsnap"]["body"] == edited_body
+
+
+def test_ot_untick_reopen_loads_dashboard_plugin_from_file(tmp_path, monkeypatch):
+    db, mcp, api, completer, ot_id = seed_reverse_completed(tmp_path, monkeypatch)
+    fake_root = tmp_path / "fake-hermes"
+    plugin_dir = fake_root / "hermes-agent" / "plugins" / "kanban" / "dashboard"
+    plugin_dir.mkdir(parents=True)
+    plugin_file = plugin_dir / "plugin_api.py"
+    plugin_file.write_text(
+        "import sqlite3\n"
+        f"DB = {str(db)!r}\n"
+        "CALLS = []\n"
+        "class UpdateTaskBody:\n"
+        "    def __init__(self, **kwargs):\n"
+        "        self.kwargs = kwargs\n"
+        "        for key, value in kwargs.items():\n"
+        "            setattr(self, key, value)\n"
+        "def update_task(task_id, payload, board=None):\n"
+        "    CALLS.append({'task_id': task_id, 'status': payload.status,"
+        " 'board': board})\n"
+        "    conn = sqlite3.connect(DB)\n"
+        "    conn.execute(\"UPDATE tasks SET status = 'todo' WHERE id = ?\","
+        " (task_id,))\n"
+        "    conn.commit()\n"
+        "    conn.close()\n"
+        "    return {'task': {'id': task_id, 'status': 'todo'}}\n",
+        "utf-8",
+    )
+    monkeypatch.setattr(sync, "hermes_root", lambda: fake_root)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    sys.modules.pop("hermes_dashboard_plugin_kanban", None)
+    try:
+        assert "hermes_dashboard_plugin_kanban" not in sys.modules
+        mcp.tasks[ot_id]["completed"] = False
+        summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+        assert summary["reverse_reopened"] == 1
+        assert task_status(db, "t_abc") == "todo"
+        mod = sys.modules.get("hermes_dashboard_plugin_kanban")
+        assert mod is not None
+        assert Path(mod.__file__) == plugin_file
+        assert mod.CALLS == [{"task_id": "t_abc", "status": "todo", "board": "default"}]
+        entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+        assert entry["status"] == "todo"
+        assert entry["last_status"] == "todo"
+        assert entry["section"] == "Todo"
+        assert entry["reopen_ot_id"] == ot_id
+        assert "rev_done" not in entry
+        log = (tmp_path / "sync.log").read_text("utf-8")
+        assert "reverse: reopened Hermes card default:t_abc" in log
+    finally:
+        sys.modules.pop("hermes_dashboard_plugin_kanban", None)
+
+
+def test_prune_stale_ot_tasks_bucket_entries(tmp_path, monkeypatch):
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch)
+    state = load_state(tmp_path)
+    now = int(time.time())
+    state["ot_tasks"] = {
+        "stale-ot": {
+            "pending": True,
+            "attempts": 3,
+            "next_retry_at": 0,
+            "last_error": "x",
+            "updated_at": now - 1000,
+        },
+        "fresh-ot": {
+            "pending": True,
+            "attempts": 1,
+            "next_retry_at": 0,
+            "last_error": "y",
+            "updated_at": now,
+        },
+    }
+    (tmp_path / "state.json").write_text(json.dumps(state), "utf-8")
+    overrides = {"gone_retention_seconds": 10}
+    summary = run_sync(tmp_path, mcp, db, cfg_overrides=overrides)
+    assert summary["pruned"] == 1
+    state2 = load_state(tmp_path)
+    assert set(state2["ot_tasks"]) == {"fresh-ot"}
+    assert state2["ot_tasks"]["fresh-ot"]["updated_at"] == now
+    summary2 = run_sync(tmp_path, mcp, db, cfg_overrides=overrides)
+    assert "pruned" not in summary2
+    assert set(load_state(tmp_path)["ot_tasks"]) == {"fresh-ot"}
+
+
+def test_ot_create_retries_initial_status_for_real_api_shape(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    mcp = FakeMcp()
+    seed_ot_task(
+        mcp,
+        "ot-100",
+        "Do the OT thing",
+        description="Full OT description",
+        assignee="Jarvis",
+        priority=1,
+    )
+    api = install_kanban_api(monkeypatch, db)
+    api.strict_initial_status = True
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["ot_created"] == 1
+    assert summary["errors"] == []
+    calls = api.tool_calls("create_task")
+    assert len(calls) == 2
+    assert calls[0]["initial_status"] == "ready"
+    assert calls[1]["initial_status"] == "running"
+    assert (
+        calls[0]["idempotency_key"] == calls[1]["idempotency_key"] == "opentodo:ot-100"
+    )
+    assert task_status(db, "hcard-1") == "ready"
+    entry = load_state(tmp_path)["tasks"]["default:hcard-1"]
+    assert entry["origin"] == "opentodo"
+    assert entry["ot_id"] == "ot-100"
+    assert entry["status"] == "ready"
+    assert entry["last_status"] == "ready"
+    assert entry["section"] == "Ready"
+    assert entry["seen"] == ["status:ready"]

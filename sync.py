@@ -15,6 +15,7 @@ from __future__ import annotations
 import fcntl
 import copy
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -453,7 +454,7 @@ class McpClient:
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
             "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
-            "User-Agent": "hermes-opentodo-kanban-sync/0.3.0",
+            "User-Agent": "hermes-opentodo-kanban-sync/0.4.0",
         }
         req = urllib.request.Request(
             self.url,
@@ -556,7 +557,7 @@ class McpClient:
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": PLUGIN_NAME, "version": "0.3.0"},
+                "clientInfo": {"name": PLUGIN_NAME, "version": "0.4.0"},
             },
         )
         self._initialized = True
@@ -784,7 +785,13 @@ def _parse_rpc_body(raw: str) -> Any:
 # state store (atomic, flock-guarded)
 # --------------------------------------------------------------------------
 def _empty_state() -> dict:
-    return {"version": 1, "project": {}, "tasks": {}, "meta": {"warned": {}}}
+    return {
+        "version": 1,
+        "project": {},
+        "tasks": {},
+        "ot_tasks": {},
+        "meta": {"warned": {}},
+    }
 
 
 class StateStore:
@@ -1082,6 +1089,29 @@ def build_description(card: dict, token: str = "") -> str:
     return f"{body}\n\n{tail}" if body else tail
 
 
+HERMES_FOOTER_RE = re.compile(r"(?:\A|\n)[ \t]*Hermes card[ \t]+\S+[ \t]*\s*\Z")
+HERMES_FOOTER_ANYWHERE_RE = re.compile(r"Hermes card\s+([^\s]+)")
+
+
+def strip_hermes_footer(text: Any) -> str:
+    raw = str(text or "")
+    match = HERMES_FOOTER_RE.search(raw)
+    if not match:
+        return raw.rstrip()
+    return raw[: match.start()].rstrip()
+
+
+def has_hermes_footer(text: Any) -> bool:
+    return bool(HERMES_FOOTER_ANYWHERE_RE.search(str(text or "")))
+
+
+hermes_body = strip_hermes_footer
+
+
+def _ot_norm_desc(raw: Any, token: str = "") -> str:
+    return excerpt(strip_hermes_footer(str(raw or "")), 800, token)
+
+
 def hermes_priority_to_ot(value: Any) -> int:
     # Hermes: int 0 is the default, higher is sooner. OpenTodo: 1 highest .. 4 default.
     try:
@@ -1184,6 +1214,13 @@ class SyncEngine:
             "paced": 0,
             "rate_limited": 0,
             "section_missing": 0,
+            "ot_created": 0,
+            "ot_updated": 0,
+            "ot_commented": 0,
+            "conflicts": 0,
+            "reverse_reopened": 0,
+            "ot_untick_ignored": 0,
+            "section_noop": 0,
         }
         self._warned_logged: set = set()
         self._baseline: Optional[dict] = None
@@ -1657,7 +1694,7 @@ class SyncEngine:
             {"project_id": project_id, "include_completed": True, "limit": 200},
         )
         by_card: dict = {}
-        footer_re = re.compile(r"Hermes card\s+([^\s]+)")
+        footer_re = HERMES_FOOTER_ANYWHERE_RE
         for task in res.get("tasks") or []:
             if not isinstance(task, dict):
                 continue
@@ -1714,6 +1751,7 @@ class SyncEngine:
         ]
         for flag in ("rev_done", "rev_done_reason", "rev_result"):
             entry.pop(flag, None)
+        entry.pop("reopen_source", None)
         entry["reopen_gen"] = int(entry.get("reopen_gen") or 0) + 1
         if entry.get("ot_id"):
             entry["reopen_ot_id"] = str(entry["ot_id"])
@@ -2301,7 +2339,21 @@ class SyncEngine:
                 last_comment_id = int(entry.get("last_comment_id") or 0)
                 for comment in read_comments(self.db_path, task_id, last_comment_id):
                     author = str(comment.get("author") or "worker")
-                    text = excerpt(comment.get("body") or "", 1500, token)
+                    raw_body = str(comment.get("body") or "")
+                    if (
+                        author.strip().casefold() == "opentodo"
+                        or raw_body.lstrip().startswith("[OpenTodo]")
+                    ):
+                        # OpenTodo-side comment: never echo it back; still advance.
+                        try:
+                            entry["last_comment_id"] = max(
+                                last_comment_id, int(comment["id"])
+                            )
+                            last_comment_id = int(entry["last_comment_id"])
+                        except Exception:
+                            pass
+                        continue
+                    text = excerpt(raw_body, 1500, token)
                     posts.append((f"comment:{comment['id']}", f"**{author}**: {text}"))
                 prev_status = entry.get("last_status")
                 if status == "running" and prev_status != "running":
@@ -2343,13 +2395,16 @@ class SyncEngine:
                     if marker == "status:done" and reopen_gen > 0:
                         id_parts.append(str(reopen_gen))
                     comment_id = deterministic_uuid(*id_parts)
+                    res = None
+                    comment_ok = False
                     try:
-                        self._write_call(
+                        res = self._write_call(
                             state,
                             "add_comment",
                             {"task_id": ot_id, "body": body[:10000], "id": comment_id},
                             1,
                         )
+                        comment_ok = True
                     except _StopTick:
                         raise
                     except McpError as exc:
@@ -2357,7 +2412,7 @@ class SyncEngine:
                             isinstance(exc.payload, dict)
                             and exc.payload.get("error") == "conflict"
                         ):
-                            pass
+                            comment_ok = True
                         else:
                             if exc.auth:
                                 raise
@@ -2370,6 +2425,26 @@ class SyncEngine:
                             if exc.budget and not getattr(exc, "paced", False):
                                 raise _StopTick("budget")
                             break
+                    if comment_ok:
+                        ot_comment_id = comment_id
+                        if isinstance(res, dict):
+                            results = res.get("results")
+                            if (
+                                isinstance(results, list)
+                                and results
+                                and isinstance(results[0], dict)
+                                and results[0].get("id")
+                            ):
+                                ot_comment_id = str(results[0]["id"])
+                        mirrored = entry.get("mirrored_ot_comment_ids")
+                        mirrored = (
+                            [str(m) for m in mirrored]
+                            if isinstance(mirrored, list)
+                            else []
+                        )
+                        if ot_comment_id and ot_comment_id not in mirrored:
+                            mirrored.append(ot_comment_id)
+                        entry["mirrored_ot_comment_ids"] = mirrored[-80:]
                     seen.append(marker)
                     seen_set.add(marker)
                     entry["seen"] = seen
@@ -2823,10 +2898,1025 @@ class SyncEngine:
         self._save(state)
         return True
 
+    # ---- OpenTodo -> Hermes (part 2) ---------------------------------------
+    def _ot_assignee_profile_map(self) -> dict:
+        return {
+            str(name).strip().casefold(): profile
+            for profile, name in (self.cfg.get("assignee_map") or {}).items()
+            if str(name).strip()
+        }
+
+    @staticmethod
+    def _ot_task_title_desc(task: dict) -> tuple[str, str]:
+        text = task.get("untrusted_text")
+        if not isinstance(text, dict):
+            text = {}
+        title = text.get("title")
+        if title is None:
+            title = task.get("title")
+        desc = text.get("description")
+        if desc is None:
+            desc = task.get("description")
+        return str(title or ""), str(desc or "")
+
+    @staticmethod
+    def _ot_task_assignee(task: dict) -> Optional[str]:
+        raw = task.get("assignee")
+        if raw is None:
+            return None
+        name = str(raw).strip()
+        return name or None
+
+    @staticmethod
+    def _ot_task_priority(task: dict) -> int:
+        try:
+            return int(task.get("priority") or 4)
+        except (TypeError, ValueError):
+            return 4
+
+    def _ot_backoff_seconds(self, attempts: int) -> float:
+        base = max(0.0, self._cfg_float("retry_backoff_seconds", 15))
+        cap = max(0.0, self._cfg_float("retry_backoff_max_seconds", 900))
+        return min(cap, base * (2 ** max(0, int(attempts) - 1)))
+
+    @staticmethod
+    def _ot_task_due(state: dict, ot_id: str, now: float) -> bool:
+        bucket = state.get("ot_tasks")
+        if not isinstance(bucket, dict):
+            return True
+        item = bucket.get(ot_id)
+        if not isinstance(item, dict):
+            return True
+        try:
+            return float(item.get("next_retry_at") or 0) <= now
+        except (TypeError, ValueError):
+            return True
+
+    def _mark_ot_pending(
+        self, state: dict, ot_id: str, exc: Any, *, label: str = "create"
+    ) -> None:
+        bucket = state.get("ot_tasks")
+        if not isinstance(bucket, dict):
+            bucket = {}
+            state["ot_tasks"] = bucket
+        item = bucket.get(ot_id)
+        if not isinstance(item, dict):
+            item = {}
+            bucket[ot_id] = item
+        attempts = int(item.get("attempts") or 0) + 1
+        detail = excerpt(str(exc), 200, self.token)
+        item["pending"] = True
+        item["attempts"] = attempts
+        item["next_retry_at"] = time.time() + self._ot_backoff_seconds(attempts)
+        item["last_error"] = detail
+        item["updated_at"] = int(time.time())
+        self._log(f"ot->hermes: {label} for {ot_id} failed ({detail})")
+        self._save(state)
+
+    def _defer_ot_pending(self, entry: dict, kind: str, reason: Any) -> None:
+        prev = entry.get("ot_pending")
+        if not isinstance(prev, dict):
+            prev = {}
+        attempts = int(prev.get("attempts") or 0) + 1
+        entry["ot_pending"] = {
+            "kind": kind,
+            "attempts": attempts,
+            "next_retry_at": time.time() + self._ot_backoff_seconds(attempts),
+            "last_error": excerpt(str(reason), 200, self.token),
+        }
+
+    def _ot_snapshot_pair(
+        self, ot_id: str, task: dict, profile: Optional[str]
+    ) -> tuple[str, str, dict, dict]:
+        token = self.token
+        raw_title, raw_desc = self._ot_task_title_desc(task)
+        title = excerpt(raw_title, 500, token) or "(untitled)"
+        desc = strip_hermes_footer(raw_desc)
+        desc_send = excerpt(desc, 800, token)
+        body = (
+            desc_send
+            if desc_send
+            else f"Created in OpenTodo (Agents → Kanban task {ot_id}). No description."
+        )
+        ot_priority = self._ot_task_priority(task)
+        ot_assignee = self._ot_task_assignee(task)
+        hermes_priority = ot_priority_to_hermes(ot_priority)
+        snap = {
+            "title": title,
+            "description": _ot_norm_desc(raw_desc, token),
+            "priority": int(ot_priority),
+            "assignee": ot_assignee,
+        }
+        hsnap = {
+            "title": title,
+            "body": excerpt(body, 800, token),
+            "priority": int(hermes_priority),
+            "assignee": canonical_assignee(profile),
+        }
+        return title, body, snap, hsnap
+
+    def _ot_created_entry(
+        self, ot_id: str, status: str, title: str, snap: dict, hsnap: dict
+    ) -> dict:
+        section_key = STATUS_TO_SECTION_KEY.get(status, "todo")
+        return {
+            "origin": "opentodo",
+            "ot_id": ot_id,
+            "status": status,
+            "last_status": status,
+            "section": self._section_name(section_key),
+            "assignee": snap.get("assignee"),
+            "title": title,
+            "snap": snap,
+            "hsnap": hsnap,
+            "seen": [f"status:{status}"],
+            "last_comment_id": 0,
+            "ot_comment_watermark": 0,
+            "ot_seen_comments": [],
+            "mirrored_ot_comment_ids": [],
+            "synced_at": int(time.time()),
+        }
+
+    def _create_hermes_task(
+        self,
+        kb: Any,
+        conn: Any,
+        *,
+        title: str,
+        body: str,
+        assignee: Optional[str],
+        priority: int,
+        idempotency_key: str,
+        board: str,
+    ) -> str:
+        kwargs = {
+            "title": title,
+            "body": body,
+            "assignee": assignee,
+            "created_by": "opentodo",
+            "priority": priority,
+            "initial_status": "ready",
+            "idempotency_key": idempotency_key,
+            "workspace_kind": "scratch",
+            "board": board,
+        }
+        try:
+            card_id = kb.create_task(conn, **kwargs)
+        except ValueError as exc:
+            if "initial_status" not in str(exc):
+                raise
+            # shortcut: hermes kanban_db only accepts running/blocked as initial_status;
+            # "running" with no parents lands as ready. Drop once hermes accepts ready.
+            kwargs["initial_status"] = "running"
+            card_id = kb.create_task(conn, **kwargs)
+        if not card_id:
+            raise RuntimeError("create_task returned no id")
+        return str(card_id)
+
+    def _create_ot_card(
+        self, kb: Any, kbc: Any, board: str, ot_id: str, task: dict, *, profile: str
+    ) -> tuple[str, dict]:
+        title, body, snap, hsnap = self._ot_snapshot_pair(ot_id, task, profile)
+        hermes_priority = int(hsnap.get("priority") or 0)
+        with kbc.connect_closing(db_path=self.db_path) as conn:
+            card_id = self._create_hermes_task(
+                kb,
+                conn,
+                title=title,
+                body=body,
+                assignee=profile,
+                priority=hermes_priority,
+                idempotency_key=f"opentodo:{ot_id}",
+                board=board,
+            )
+        status = "ready"
+        row = None
+        try:
+            rows = read_cards(self.db_path, card_id, include_archived=True)
+            if rows:
+                row = rows[0]
+        except Exception:  # noqa: BLE001 - fall back to synthetic values
+            row = None
+        if isinstance(row, dict):
+            status = str(row.get("status") or "ready")
+            hsnap = hermes_snapshot(row, self.token)
+            title = excerpt(row.get("title") or title, 500, self.token) or "(untitled)"
+        return card_id, self._ot_created_entry(ot_id, status, title, snap, hsnap)
+
+    def _complete_ot_mirror(
+        self, board: str, card_id: str, ot_id: str, task: dict
+    ) -> tuple[bool, str, str]:
+        completed_at = task.get("completed_at")
+        stamp = f", {completed_at}" if completed_at else ""
+        result_text = f"Completed in OpenTodo by Mohamed (mirrored task {ot_id}{stamp})"
+        metadata = {
+            "reverse_sync": True,
+            "source": PLUGIN_NAME,
+            "opentodo_task_id": ot_id,
+            "opentodo_completed_at": completed_at,
+        }
+        try:
+            _SUPPRESS_TASK_HOOKS.add(card_id)
+            ok, reason = self.complete_card(board, card_id, result_text, metadata)
+        except Exception as exc:  # noqa: BLE001 - never escape
+            ok, reason = False, f"{type(exc).__name__}: {exc}"
+        finally:
+            _SUPPRESS_TASK_HOOKS.discard(card_id)
+        return bool(ok), str(reason or ""), result_text
+
+    def _mark_ot_backfill_completed(
+        self, state: dict, entry: dict, ot_id: str, result_text: str
+    ) -> None:
+        now = int(time.time())
+        entry["completed"] = True
+        entry["rev_done"] = now
+        entry["rev_done_reason"] = "reverse_completed"
+        entry["rev_result"] = result_text
+        entry["status"] = "done"
+        entry["last_status"] = "done"
+        entry["section"] = self._section_name("done")
+        entry["seen"] = ["status:done"]
+        entry["synced_at"] = now
+        entry["reverse_pending"] = False
+        for flag in (
+            "reverse_pending_error",
+            "reverse_pending_since",
+            "pending",
+            "last_error",
+            "attempts",
+            "next_retry_at",
+            "ot_pending",
+        ):
+            entry.pop(flag, None)
+        bucket = state.get("ot_tasks")
+        if isinstance(bucket, dict):
+            bucket.pop(ot_id, None)
+
+    def _mark_ot_backfill_hermes_done(
+        self,
+        state: dict,
+        entry: dict,
+        ot_id: str,
+        status: str,
+        result: str = "",
+    ) -> None:
+        now = int(time.time())
+        entry["completed"] = True
+        entry["rev_done"] = now
+        entry["rev_done_reason"] = f"hermes_{status}"
+        entry["rev_result"] = str(result or "")
+        entry["status"] = status
+        entry["last_status"] = status
+        entry["section"] = self._section_name("done")
+        entry["seen"] = [f"status:{status}"]
+        entry["synced_at"] = now
+        entry["reverse_pending"] = False
+        for flag in (
+            "reverse_pending_error",
+            "reverse_pending_since",
+            "pending",
+            "last_error",
+            "attempts",
+            "next_retry_at",
+            "ot_pending",
+        ):
+            entry.pop(flag, None)
+        bucket = state.get("ot_tasks")
+        if isinstance(bucket, dict):
+            bucket.pop(ot_id, None)
+        self._save(state)
+
+    def _list_ot_tasks(
+        self, state: dict, project_id: str, *, include_completed: bool
+    ) -> tuple[list[dict], bool]:
+        tasks: list[dict] = []
+        cursor: Optional[str] = None
+        complete = True
+        for _ in range(10):
+            if self._budget_left() <= 0.3:
+                complete = False
+                break
+            args: dict = {
+                "project_id": project_id,
+                "include_completed": bool(include_completed),
+                "limit": 200,
+            }
+            if cursor:
+                args["cursor"] = cursor
+            res = self._call_tool(state, self.client, "list_tasks", args)
+            for task in res.get("tasks") or []:
+                if isinstance(task, dict):
+                    tasks.append(task)
+            cursor = res.get("next_cursor")
+            if not cursor:
+                break
+        else:
+            # Exhausted the 10-page cap while more pages remained.
+            complete = False
+        return tasks, complete
+
+    def _ot_section_noop(
+        self,
+        state: dict,
+        key: str,
+        entry: dict,
+        task: dict,
+        status: str,
+        sections: dict,
+        section_id_to_name: dict,
+    ) -> None:
+        if status in ("done", "archived") or task.get("completed"):
+            return
+        expected_name = self._section_name(STATUS_TO_SECTION_KEY.get(status, "todo"))
+        expected_id = sections.get(expected_name)
+        if expected_id is None:
+            return
+        sid = task.get("section_id")
+        if sid is None:
+            return
+        if str(sid or "") == str(expected_id):
+            return
+        ot_section = section_id_to_name.get(str(sid)) if sid is not None else None
+        entry["section"] = ot_section or (str(sid) if sid is not None else None)
+        open_names = {
+            self._section_name(k)
+            for k in ("triage", "todo", "ready", "in_progress", "blocked", "review")
+        }
+        if ot_section in open_names and not entry.get("section_noop"):
+            self._log(
+                f"section_noop: {key} moved to {ot_section} in OpenTodo; "
+                f"Hermes status {status} keeps {expected_name}"
+            )
+            entry["section_noop"] = int(time.time())
+            self.summary["section_noop"] += 1
+        self._save(state)
+
+    @staticmethod
+    def _comment_id_num(cid: Any) -> Optional[int]:
+        if cid is None:
+            return None
+        try:
+            return int(str(cid).strip())
+        except (TypeError, ValueError):
+            return None
+
+    def _ot_merge(
+        self,
+        state: dict,
+        board: str,
+        key: str,
+        entry: dict,
+        card: dict,
+        list_task: dict,
+        task_full: dict,
+        ot_assignee_to_profile: dict,
+        kb: Any,
+        kbc: Any,
+    ) -> None:
+        token = self.token
+        base = entry.get("snap")
+        hbase = entry.get("hsnap")
+        if not isinstance(base, dict) or not isinstance(hbase, dict):
+            return
+        combined = dict(list_task)
+        for k, v in (task_full or {}).items():
+            if k == "untrusted_text" and isinstance(v, dict):
+                base_text = combined.get("untrusted_text")
+                merged_text = dict(base_text) if isinstance(base_text, dict) else {}
+                for tk, tv in v.items():
+                    if tv is not None:
+                        merged_text[tk] = tv
+                combined["untrusted_text"] = merged_text
+            elif v is not None:
+                combined[k] = v
+        raw_title, raw_desc = self._ot_task_title_desc(combined)
+        ot_now = {
+            "title": excerpt(raw_title, 500, token) or "(untitled)",
+            "description": _ot_norm_desc(raw_desc, token),
+            "priority": self._ot_task_priority(combined),
+            "assignee": self._ot_task_assignee(combined),
+        }
+        desc_send = excerpt(strip_hermes_footer(raw_desc), 800, token)
+        try:
+            base_priority = int(base.get("priority"))
+        except (TypeError, ValueError):
+            base_priority = ot_now["priority"]
+        base_ot = {
+            "title": base.get("title"),
+            "description": _ot_norm_desc(base.get("description"), token),
+            "priority": base_priority,
+            "assignee": base.get("assignee"),
+        }
+        hermes_now = hermes_snapshot(card, token)
+        hermes_vals = {
+            "title": hermes_now.get("title"),
+            "description": hermes_now.get("body"),
+            "priority": hermes_now.get("priority"),
+            "assignee": hermes_now.get("assignee"),
+        }
+        hbase_vals = {
+            "title": hbase.get("title"),
+            "description": hbase.get("body"),
+            "priority": hbase.get("priority"),
+            "assignee": hbase.get("assignee"),
+        }
+        apply = {
+            "title": False,
+            "description": False,
+            "priority": False,
+            "assignee": False,
+        }
+        state_changed = False
+        for field in ("title", "description", "priority", "assignee"):
+            ot_changed = ot_now[field] != base_ot[field]
+            hermes_changed = hermes_vals[field] != hbase_vals[field]
+            if ot_changed and not hermes_changed:
+                apply[field] = True
+            elif ot_changed and hermes_changed:
+                conflicts = entry.get("ot_conflict_fields")
+                if not isinstance(conflicts, list):
+                    conflicts = []
+                    entry["ot_conflict_fields"] = conflicts
+                if field not in conflicts:
+                    conflicts.append(field)
+                    self._log(
+                        f"conflict: {key} {field} changed on both sides; Hermes wins"
+                    )
+                    self.summary["conflicts"] += 1
+                    state_changed = True
+                if base.get(field) != ot_now[field]:
+                    state_changed = True
+                base[field] = ot_now[field]
+
+        edit_kwargs: dict = {}
+        if apply["title"]:
+            edit_kwargs["title"] = ot_now["title"]
+        if apply["description"]:
+            edit_kwargs["body"] = desc_send
+        if apply["priority"]:
+            edit_kwargs["priority"] = ot_priority_to_hermes(ot_now["priority"])
+        apply_assignee = apply["assignee"]
+        profile: Optional[str] = None
+        if apply_assignee:
+            raw_assignee = ot_now.get("assignee")
+            if raw_assignee is None:
+                profile = None
+            else:
+                profile = ot_assignee_to_profile.get(
+                    str(raw_assignee).strip().casefold()
+                )
+                if not profile:
+                    apply_assignee = False
+                    if entry.get("ot_unmapped_assignee") != raw_assignee:
+                        entry["ot_unmapped_assignee"] = raw_assignee
+                        state_changed = True
+                        self._log(
+                            f"ot->hermes: {key} assignee "
+                            f"{excerpt(str(raw_assignee), 80, token)} has no Hermes"
+                            " profile; not reassigned"
+                        )
+
+        applied = {
+            "title": False,
+            "description": False,
+            "priority": False,
+            "assignee": False,
+        }
+        deferred = False
+        if edit_kwargs or apply_assignee:
+            card_id = key[len(f"{board}:") :]
+            try:
+                with kbc.connect_closing(db_path=self.db_path) as conn:
+                    if apply_assignee:
+                        refused = ""
+                        _SUPPRESS_TASK_HOOKS.add(card_id)
+                        try:
+                            ok_assign = bool(kb.reassign_task(conn, card_id, profile))
+                            if not ok_assign:
+                                refused = "card is running or reassignment refused"
+                        except RuntimeError as exc:
+                            refused = excerpt(str(exc), 120, token) or "card is running"
+                        finally:
+                            _SUPPRESS_TASK_HOOKS.discard(card_id)
+                        if refused:
+                            self._defer_ot_pending(entry, "assignee", refused)
+                            self._log(
+                                f"ot->hermes: {key} assignee deferred "
+                                f"({excerpt(refused, 120, token)})"
+                            )
+                            deferred = True
+                        else:
+                            applied["assignee"] = True
+                    if not deferred and edit_kwargs:
+                        _SUPPRESS_TASK_HOOKS.add(card_id)
+                        try:
+                            ok_edit = bool(kb.edit_task(conn, card_id, **edit_kwargs))
+                        finally:
+                            _SUPPRESS_TASK_HOOKS.discard(card_id)
+                        if ok_edit:
+                            applied["title"] = "title" in edit_kwargs
+                            applied["description"] = "body" in edit_kwargs
+                            applied["priority"] = "priority" in edit_kwargs
+                        else:
+                            self._defer_ot_pending(entry, "edit", "edit_task refused")
+                            self._log(
+                                f"ot->hermes: {key} edit deferred (edit_task refused)"
+                            )
+                            deferred = True
+            except Exception as exc:  # noqa: BLE001 - never escape
+                detail = excerpt(f"{type(exc).__name__}: {exc}", 160, token)
+                self._defer_ot_pending(entry, "edit", detail)
+                self._log(f"ot->hermes: {key} update failed ({detail})")
+                applied = {field: False for field in applied}
+                deferred = True
+        if deferred:
+            state_changed = True
+
+        applied_any = any(applied.values())
+        if applied["title"]:
+            base["title"] = ot_now["title"]
+            hbase["title"] = excerpt(ot_now["title"], 500, token) or "(untitled)"
+            entry["title"] = hbase["title"]
+        if applied["description"]:
+            base["description"] = ot_now["description"]
+            hbase["body"] = ot_now["description"]
+        if applied["priority"]:
+            base["priority"] = ot_now["priority"]
+            hbase["priority"] = ot_priority_to_hermes(ot_now["priority"])
+        if applied["assignee"]:
+            base["assignee"] = ot_now["assignee"]
+            hbase["assignee"] = canonical_assignee(profile)
+            entry["assignee"] = ot_now["assignee"]
+            entry.pop("ot_unmapped_assignee", None)
+        if applied_any:
+            self.summary["ot_updated"] += 1
+            state_changed = True
+        if not deferred and entry.get("ot_pending"):
+            entry.pop("ot_pending", None)
+            state_changed = True
+        if state_changed:
+            self._save(state)
+
+    def _ot_comments(
+        self,
+        state: dict,
+        key: str,
+        entry: dict,
+        card_id: str,
+        task_full: dict,
+        kb: Any,
+        kbc: Any,
+    ) -> None:
+        token = self.token
+        comments = task_full.get("comments")
+        if not isinstance(comments, list) or not comments:
+            return
+        seen_list = entry.get("ot_seen_comments")
+        seen_list = [str(x) for x in seen_list] if isinstance(seen_list, list) else []
+        mirrored = entry.get("mirrored_ot_comment_ids")
+        mirrored = [str(x) for x in mirrored] if isinstance(mirrored, list) else []
+        seen_set = set(seen_list)
+        mirrored_set = set(mirrored)
+        try:
+            initial_watermark = int(entry.get("ot_comment_watermark") or 0)
+        except (TypeError, ValueError):
+            initial_watermark = 0
+        changed = False
+
+        def advance_watermark(num_val: Optional[int]) -> None:
+            nonlocal changed
+            if num_val is None:
+                return
+            try:
+                current = int(entry.get("ot_comment_watermark") or 0)
+            except (TypeError, ValueError):
+                current = 0
+            if num_val > current:
+                entry["ot_comment_watermark"] = num_val
+                changed = True
+
+        def mark_seen(cid_str: str) -> None:
+            nonlocal seen_list, changed
+            if not cid_str or cid_str in seen_set:
+                return
+            seen_list.append(cid_str)
+            seen_set.add(cid_str)
+            seen_list = seen_list[-80:]
+            entry["ot_seen_comments"] = seen_list
+            changed = True
+
+        for comment in comments:
+            if not isinstance(comment, dict):
+                continue
+            cid = comment.get("id")
+            cid_str = str(cid) if cid is not None else ""
+            num = self._comment_id_num(cid)
+            if cid_str and (cid_str in seen_set or cid_str in mirrored_set):
+                advance_watermark(num)
+                continue
+            if num is not None and num <= initial_watermark:
+                continue
+            text = comment.get("untrusted_text")
+            if not isinstance(text, dict):
+                text = {}
+            author = str(text.get("author") or "OpenTodo")
+            body = str(text.get("body") or "")
+            stripped = body.lstrip()
+            mirror_shape = (
+                stripped.startswith("**") and "**: " in stripped[:120]
+            ) or stripped.startswith(
+                (
+                    "Working: ",
+                    "Blocked: ",
+                    "Review: ",
+                    "Completed",
+                    "Profile: ",
+                )
+            )
+            if not body.strip() or mirror_shape:
+                mark_seen(cid_str)
+                advance_watermark(num)
+                continue
+            comment_body = f"[OpenTodo] {author}: {excerpt(body, 1500, token)}"
+            try:
+                with kbc.connect_closing(db_path=self.db_path) as conn:
+                    _SUPPRESS_TASK_HOOKS.add(card_id)
+                    try:
+                        kb.add_comment(
+                            conn, card_id, author="opentodo", body=comment_body
+                        )
+                    finally:
+                        _SUPPRESS_TASK_HOOKS.discard(card_id)
+            except Exception as exc:  # noqa: BLE001 - never escape
+                detail = excerpt(f"{type(exc).__name__}: {exc}", 160, token)
+                self._log(f"ot->hermes: {key} comment {cid_str} failed ({detail})")
+                self._defer_ot_pending(entry, "comment", detail)
+                self._save(state)
+                return
+            mark_seen(cid_str)
+            advance_watermark(num)
+            self.summary["ot_commented"] += 1
+        if changed:
+            self._save(state)
+
+    def _ot_backfill(
+        self,
+        state: dict,
+        board: str,
+        kb: Any,
+        kbc: Any,
+        completed_tasks: list[dict],
+        board_entries: dict,
+        mapped_ot_ids: set,
+        ot_assignee_to_profile: dict,
+        list_complete: bool = True,
+    ) -> None:
+        prefix = f"{board}:"
+        all_ok = True
+        cut_short = False
+        for task in completed_tasks:
+            if self._budget_left() <= 0.3:
+                cut_short = True
+                break
+            ot_id = str(task.get("id") or "")
+            if not ot_id:
+                continue
+            existing = board_entries.get(ot_id)
+            if existing is not None:
+                key, entry = existing
+                if (
+                    entry.get("origin") != "opentodo"
+                    or entry.get("rev_done")
+                    or entry.get("gone")
+                ):
+                    continue
+                if not self._ot_task_due(state, ot_id, time.time()):
+                    all_ok = False
+                    continue
+                card_id = key[len(prefix) :]
+                card = next(
+                    (
+                        c
+                        for c in read_cards(
+                            self.db_path, card_id, include_archived=True
+                        )
+                        if str(c.get("id")) == card_id
+                    ),
+                    None,
+                )
+                if card is None:
+                    continue
+                card_status = str(card.get("status") or "").strip()
+                if card_status in ("done", "archived"):
+                    self._mark_ot_backfill_hermes_done(
+                        state, entry, ot_id, card_status, str(card.get("result") or "")
+                    )
+                    continue
+                ok, reason, result_text = self._complete_ot_mirror(
+                    board, card_id, ot_id, task
+                )
+                if not ok:
+                    self._mark_ot_pending(
+                        state, ot_id, reason or "completion failed", label="complete"
+                    )
+                    all_ok = False
+                    continue
+                if not isinstance(entry.get("snap"), dict) or not isinstance(
+                    entry.get("hsnap"), dict
+                ):
+                    assignee = self._ot_task_assignee(task)
+                    profile = ot_assignee_to_profile.get(
+                        str(assignee or "").strip().casefold()
+                    )
+                    if not profile:
+                        old = entry.get("hsnap")
+                        profile = (
+                            canonical_assignee(old.get("assignee"))
+                            if isinstance(old, dict)
+                            else None
+                        )
+                    _title, _body, snap, hsnap = self._ot_snapshot_pair(
+                        ot_id, task, profile
+                    )
+                    entry["snap"] = snap
+                    entry["hsnap"] = hsnap
+                self._mark_ot_backfill_completed(state, entry, ot_id, result_text)
+                self._save(state)
+                continue
+            _raw_title, raw_desc = self._ot_task_title_desc(task)
+            if has_hermes_footer(raw_desc):
+                continue
+            if ot_id in mapped_ot_ids:
+                continue
+            assignee = self._ot_task_assignee(task)
+            if not assignee:
+                continue
+            profile = ot_assignee_to_profile.get(assignee.strip().casefold())
+            if not profile:
+                continue
+            if not self._ot_task_due(state, ot_id, time.time()):
+                all_ok = False
+                continue
+            try:
+                card_id, entry = self._create_ot_card(
+                    kb, kbc, board, ot_id, task, profile=profile
+                )
+            except Exception as exc:  # noqa: BLE001 - never escape
+                self._mark_ot_pending(state, ot_id, exc, label="create")
+                all_ok = False
+                continue
+            key = f"{board}:{card_id}"
+            state.setdefault("tasks", {})[key] = entry
+            board_entries[ot_id] = (key, entry)
+            mapped_ot_ids.add(ot_id)
+            self.summary["ot_created"] += 1
+            self._save(state)
+            ok, reason, result_text = self._complete_ot_mirror(
+                board, card_id, ot_id, task
+            )
+            if not ok:
+                card_row = next(
+                    (
+                        c
+                        for c in read_cards(
+                            self.db_path, card_id, include_archived=True
+                        )
+                        if str(c.get("id")) == card_id
+                    ),
+                    None,
+                )
+                card_status = (
+                    str(card_row.get("status") or "").strip()
+                    if isinstance(card_row, dict)
+                    else ""
+                )
+                if card_status in ("done", "archived"):
+                    self._mark_ot_backfill_hermes_done(
+                        state,
+                        entry,
+                        ot_id,
+                        card_status,
+                        str(card_row.get("result") or ""),
+                    )
+                    continue
+                self._mark_ot_pending(
+                    state, ot_id, reason or "completion failed", label="complete"
+                )
+                all_ok = False
+                continue
+            self._mark_ot_backfill_completed(state, entry, ot_id, result_text)
+            self._save(state)
+        if all_ok and not cut_short and list_complete:
+            migrations = state.setdefault("meta", {}).setdefault("migrations", {})
+            migrations["v040_ot_backfill"] = True
+            self._save(state)
+
+    def ot_to_hermes_pass(self, state: dict, project: dict, board: str) -> None:
+        if self._budget_left() <= 0.3:
+            return
+        kb, kbc = _load_hermes_kanban_api()
+        if kb is None or kbc is None:
+            self._warn_once(
+                state,
+                "ot_hermes_api_unavailable",
+                "ot->hermes: Hermes kanban API unavailable; OpenTodo changes not mirrored",
+            )
+            return
+        token = self.token
+        meta = state.get("meta") if isinstance(state.get("meta"), dict) else {}
+        migrations = (
+            meta.get("migrations") if isinstance(meta.get("migrations"), dict) else {}
+        )
+        backfill_done = bool(migrations.get("v040_ot_backfill"))
+        try:
+            tasks, list_complete = self._list_ot_tasks(
+                state,
+                str(project.get("id")),
+                include_completed=not backfill_done,
+            )
+        except _StopTick:
+            raise
+        except McpError as exc:
+            if exc.auth:
+                raise
+            self.summary["errors"].append(excerpt(f"ot list_tasks: {exc}", 160, token))
+            return
+        open_tasks = [t for t in tasks if not t.get("completed")]
+        completed_tasks = (
+            [t for t in tasks if t.get("completed")] if not backfill_done else []
+        )
+        cards_by_id = {str(c.get("id")): c for c in read_cards(self.db_path)}
+        mapped_ot_ids: set = set()
+        board_entries: dict = {}
+        prefix = f"{board}:"
+        tasks_state = state.get("tasks")
+        if isinstance(tasks_state, dict):
+            for key, entry in tasks_state.items():
+                if not isinstance(entry, dict) or not entry.get("ot_id"):
+                    continue
+                oid = str(entry["ot_id"])
+                mapped_ot_ids.add(oid)
+                if str(key).startswith(prefix):
+                    board_entries[oid] = (str(key), entry)
+        ot_assignee_to_profile = self._ot_assignee_profile_map()
+        if not backfill_done:
+            self._ot_backfill(
+                state,
+                board,
+                kb,
+                kbc,
+                completed_tasks,
+                board_entries,
+                mapped_ot_ids,
+                ot_assignee_to_profile,
+                list_complete,
+            )
+        # A1: create Hermes cards for unmapped open OpenTodo tasks.
+        for task in open_tasks:
+            if self._budget_left() <= 0.3:
+                break
+            ot_id = str(task.get("id") or "")
+            if not ot_id or ot_id in mapped_ot_ids:
+                continue
+            _raw_title, raw_desc = self._ot_task_title_desc(task)
+            if has_hermes_footer(raw_desc):
+                continue
+            assignee = self._ot_task_assignee(task)
+            if not assignee:
+                continue
+            profile = ot_assignee_to_profile.get(assignee.strip().casefold())
+            if not profile:
+                continue
+            if not self._ot_task_due(state, ot_id, time.time()):
+                continue
+            try:
+                card_id, entry = self._create_ot_card(
+                    kb, kbc, board, ot_id, task, profile=profile
+                )
+            except Exception as exc:  # noqa: BLE001 - never escape
+                self._mark_ot_pending(state, ot_id, exc, label="create")
+                continue
+            key = f"{board}:{card_id}"
+            state.setdefault("tasks", {})[key] = entry
+            board_entries[ot_id] = (key, entry)
+            mapped_ot_ids.add(ot_id)
+            bucket = state.get("ot_tasks")
+            if isinstance(bucket, dict):
+                bucket.pop(ot_id, None)
+            self.summary["ot_created"] += 1
+            self._save(state)
+        # B/C2/E: mapped open tasks — section moves, three-way edit merge, comments.
+        sections = project.get("sections") or {}
+        section_id_to_name = {str(v): k for k, v in sections.items()}
+        get_task_count = 0
+        max_get = max(1, int(self.cfg.get("max_tasks_per_tick") or 25))
+        candidates: list[tuple[str, str, dict, dict]] = []
+        for task in open_tasks:
+            ot_id = str(task.get("id") or "")
+            if not ot_id or ot_id not in mapped_ot_ids:
+                continue
+            existing = board_entries.get(ot_id)
+            if existing is None:
+                continue
+            key, entry = existing
+            if entry.get("gone"):
+                continue
+            pending = entry.get("ot_pending")
+            if isinstance(pending, dict):
+                try:
+                    if float(pending.get("next_retry_at") or 0) > time.time():
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            candidates.append((key, ot_id, task, entry))
+        candidates.sort(key=lambda item: item[1])
+        if len(candidates) > max_get:
+            meta_obj = state.get("meta")
+            cursor = (
+                meta_obj.get("ot_get_cursor") if isinstance(meta_obj, dict) else None
+            )
+            if cursor:
+                start = 0
+                for idx, item in enumerate(candidates):
+                    if item[1] > str(cursor):
+                        start = idx
+                        break
+                if start:
+                    candidates = candidates[start:] + candidates[:start]
+        truncated = False
+        last_processed_ot_id: Optional[str] = None
+        for key, ot_id, task, entry in candidates:
+            if self._budget_left() <= 0.3:
+                truncated = True
+                break
+            task_id = key[len(prefix) :]
+            card = cards_by_id.get(task_id)
+            status = (
+                str(card.get("status") or "").strip() if isinstance(card, dict) else ""
+            )
+            if isinstance(card, dict):
+                self._ot_section_noop(
+                    state, key, entry, task, status, sections, section_id_to_name
+                )
+            if (
+                not isinstance(card, dict)
+                or status in ("done", "archived")
+                or entry.get("rev_done")
+            ):
+                last_processed_ot_id = ot_id
+                continue
+            if self._budget_left() <= 0.5:
+                truncated = True
+                break
+            if get_task_count >= max_get:
+                truncated = True
+                break
+            get_task_count += 1
+            last_processed_ot_id = ot_id
+            try:
+                res = self._call_tool(state, self.client, "get_task", {"id": ot_id})
+            except _StopTick:
+                raise
+            except McpError as exc:
+                if exc.auth:
+                    raise
+                self.summary["errors"].append(
+                    excerpt(f"ot get_task: {exc}", 160, token)
+                )
+                continue
+            if isinstance(res, dict) and isinstance(res.get("task"), dict):
+                task_full = res["task"]
+            elif isinstance(res, dict):
+                task_full = res
+            else:
+                continue
+            self._ot_merge(
+                state,
+                board,
+                key,
+                entry,
+                card,
+                task,
+                task_full,
+                ot_assignee_to_profile,
+                kb,
+                kbc,
+            )
+            self._ot_comments(state, key, entry, task_id, task_full, kb, kbc)
+        meta_obj = state.get("meta")
+        if truncated:
+            if last_processed_ot_id is not None:
+                state.setdefault("meta", {})["ot_get_cursor"] = last_processed_ot_id
+                self._save(state)
+        elif isinstance(meta_obj, dict) and "ot_get_cursor" in meta_obj:
+            meta_obj.pop("ot_get_cursor", None)
+            self._save(state)
+
     # ---- reverse sync: OpenTodo-side done -> Hermes card complete ----------
-    def _completed_ot_tasks(self, state: dict, project_id: str) -> dict:
-        """OpenTodo task id -> completed_at for completed tasks in the mirror project."""
-        done: dict = {}
+    def _all_ot_tasks(self, state: dict, project_id: str) -> tuple[dict, dict]:
+        """OpenTodo task id -> task, and id -> completed_at for completed ones."""
+        all_tasks: dict = {}
+        completed: dict = {}
         cursor: Optional[str] = None
         for _ in range(10):
             args: dict = {
@@ -2841,12 +3931,15 @@ class SyncEngine:
                 if not isinstance(task, dict):
                     continue
                 tid = str(task.get("id") or "")
-                if tid and task.get("completed"):
-                    done[tid] = task.get("completed_at")
+                if not tid:
+                    continue
+                all_tasks[tid] = task
+                if task.get("completed"):
+                    completed[tid] = task.get("completed_at")
             cursor = res.get("next_cursor")
             if not cursor or self._budget_left() <= 1.0:
                 break
-        return done
+        return all_tasks, completed
 
     def _complete_hermes_card(
         self, board: str, task_id: str, result_text: str, metadata: dict
@@ -2929,6 +4022,45 @@ class SyncEngine:
             tail[-1] if tail else f"CLI exit {proc.returncode}", 200, self.token
         )
 
+    def _reopen_hermes_card(self, board: str, task_id: str) -> tuple[bool, str]:
+        """Reopen a Hermes card via the dashboard plugin API (never raw SQL)."""
+        mod = sys.modules.get("hermes_dashboard_plugin_kanban")
+        if mod is None:
+            root = hermes_root() / "hermes-agent"
+            if str(root) not in sys.path:
+                sys.path.insert(0, str(root))
+            path = hermes_root() / "hermes-agent/plugins/kanban/dashboard/plugin_api.py"
+            if not path.exists():
+                return False, "dashboard plugin API not found"
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    "hermes_dashboard_plugin_kanban", path
+                )
+                if spec is None or spec.loader is None:
+                    return False, "dashboard plugin API not loadable"
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["hermes_dashboard_plugin_kanban"] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except Exception:
+                    sys.modules.pop("hermes_dashboard_plugin_kanban", None)
+                    raise
+            except Exception as exc:  # noqa: BLE001
+                return False, excerpt(f"{type(exc).__name__}: {exc}", 160, self.token)
+        update_task = getattr(mod, "update_task", None)
+        body_cls = getattr(mod, "UpdateTaskBody", None)
+        if not callable(update_task) or body_cls is None:
+            return False, "dashboard plugin update_task unavailable"
+        try:
+            _SUPPRESS_TASK_HOOKS.add(task_id)
+            try:
+                update_task(task_id, body_cls(status="todo"), board=board)
+            finally:
+                _SUPPRESS_TASK_HOOKS.discard(task_id)
+            return True, "reopened"
+        except Exception as exc:  # noqa: BLE001
+            return False, excerpt(f"{type(exc).__name__}: {exc}", 160, self.token)
+
     def reverse_pass(
         self,
         state: dict,
@@ -2959,16 +4091,36 @@ class SyncEngine:
         changed = False
         cards_by_id = {str(c.get("id")): c for c in read_cards(self.db_path)}
         candidates: list[tuple[str, dict, str, dict]] = []
+        reopen_entries: list[tuple[str, dict, str, str]] = []
+        untick_entries: list[tuple[str, dict, str]] = []
         prefix = f"{board}:"
         for key, entry in (state.get("tasks") or {}).items():
             if not isinstance(entry, dict) or not entry.get("ot_id"):
                 continue
             if not str(key).startswith(prefix):
                 continue
-            if entry.get("rev_done") or entry.get("gone"):
-                continue  # already closed, or its OpenTodo task was deleted
-            if entry.get("reopen_ot_id") and str(entry.get("reopen_ot_id")) == str(
-                entry.get("ot_id")
+            if entry.get("gone"):
+                continue  # its OpenTodo task was deleted
+            if entry.get("rev_done"):
+                reason = str(entry.get("rev_done_reason") or "")
+                if reason == "reverse_completed":
+                    reopen_entries.append(
+                        (
+                            str(key),
+                            entry,
+                            str(key)[len(prefix) :],
+                            str(entry["ot_id"]),
+                        )
+                    )
+                elif reason.startswith("hermes_") and not entry.get(
+                    "ot_untick_ignored"
+                ):
+                    untick_entries.append((str(key), entry, str(entry["ot_id"])))
+                continue  # already closed: untick/reopen handled below
+            if (
+                entry.get("reopen_ot_id")
+                and str(entry.get("reopen_ot_id")) == str(entry.get("ot_id"))
+                and entry.get("reopen_source") != "opentodo"
             ):
                 # Card was reopened by hand; the same completed OpenTodo task
                 # must not re-complete it again.
@@ -3003,12 +4155,12 @@ class SyncEngine:
                 self.summary["reverse_pending"] += 1
                 continue
             candidates.append((str(key), entry, task_id, card))
-        if not candidates:
+        if not candidates and not reopen_entries and not untick_entries:
             if changed:
                 self._save(state)
             return
         try:
-            completed = self._completed_ot_tasks(state, str(project.get("id")))
+            all_tasks, completed = self._all_ot_tasks(state, str(project.get("id")))
         except McpError as exc:
             if exc.auth:
                 raise
@@ -3074,6 +4226,8 @@ class SyncEngine:
             entry["reverse_pending"] = False
             entry.pop("reverse_pending_error", None)
             entry.pop("reverse_pending_since", None)
+            entry.pop("reopen_source", None)
+            entry.pop("reopen_ot_id", None)
             entry["pending"] = False
             entry.pop("last_error", None)
             entry.pop("attempts", None)
@@ -3083,6 +4237,134 @@ class SyncEngine:
             self._log(
                 f"reverse: completed Hermes card {key} from OpenTodo task {ot_id}"
             )
+            changed = True
+            self._save(state)
+        for key, entry, ot_id in untick_entries:
+            task = all_tasks.get(ot_id)
+            if task is None or task.get("completed"):
+                continue
+            if entry.get("ot_untick_ignored"):
+                continue
+            self._log(
+                f"reverse: OpenTodo task {ot_id} unticked for Hermes-origin "
+                f"completion {key}; ignoring (Hermes completed it)"
+            )
+            entry["ot_untick_ignored"] = now
+            self.summary["ot_untick_ignored"] += 1
+            changed = True
+            self._save(state)
+        for key, entry, task_id, ot_id in reopen_entries:
+            task = all_tasks.get(ot_id)
+            if task is None or task.get("completed"):
+                continue
+            card = cards_by_id.get(task_id)
+            if card is None:
+                continue
+            pending = entry.get("ot_pending")
+            if isinstance(pending, dict) and pending.get("kind") == "reopen":
+                try:
+                    if float(pending.get("next_retry_at") or 0) > time.time():
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            if self._budget_left() <= 0.3:
+                break
+            status = str(card.get("status") or "").strip()
+            if status == "running":
+                was_pending = isinstance(pending, dict) and (
+                    pending.get("kind") == "reopen"
+                )
+                self._defer_ot_pending(entry, "reopen", "hermes card is running")
+                if not was_pending:
+                    self._log(f"reverse: cannot reopen {key} while running; deferred")
+                changed = True
+                self._save(state)
+                continue
+            if status != "done":
+                # Already reopened (todo) or archived: forward sync handles the
+                # reopen bookkeeping; never call the dashboard API here.
+                continue
+            ok, reason = self._reopen_hermes_card(board, task_id)
+            if ok:
+                for flag in (
+                    "rev_done",
+                    "rev_done_reason",
+                    "rev_result",
+                    "ot_pending",
+                    "reverse_pending_error",
+                    "reverse_pending_since",
+                    "ot_reopen_failed_logged",
+                    "ot_reopen_comment_at",
+                ):
+                    entry.pop(flag, None)
+                entry["reverse_pending"] = False
+                entry["completed"] = False
+                entry["status"] = "todo"
+                entry["last_status"] = "todo"
+                entry["pending"] = False
+                for flag in ("last_error", "attempts", "next_retry_at"):
+                    entry.pop(flag, None)
+                entry["section"] = self._section_name(STATUS_TO_SECTION_KEY["todo"])
+                entry["reopen_ot_id"] = ot_id
+                entry["reopen_source"] = "opentodo"
+                entry["reopen_gen"] = int(entry.get("reopen_gen") or 0) + 1
+                seen = [str(m) for m in (entry.get("seen") or [])]
+                seen = [m for m in seen if m != "status:done"]
+                if "status:todo" not in seen:
+                    seen.append("status:todo")
+                entry["seen"] = seen
+                try:
+                    rows = read_cards(self.db_path, task_id, include_archived=True)
+                    if rows:
+                        entry["hsnap"] = hermes_snapshot(rows[0], self.token)
+                except Exception:  # noqa: BLE001 - keep existing snapshot
+                    pass
+                self.summary["reverse_reopened"] += 1
+                self._log(
+                    f"reverse: reopened Hermes card {key} from OpenTodo task {ot_id}"
+                )
+                changed = True
+                self._save(state)
+                continue
+            safe_reason = excerpt(str(reason), 160, self.token)
+            if not entry.get("ot_reopen_failed_logged"):
+                entry["ot_reopen_failed_logged"] = now
+                self._log(
+                    f"reverse: cannot reopen {key} from OpenTodo yet "
+                    f"({safe_reason}); will retry"
+                )
+            if not entry.get("ot_reopen_comment_at"):
+                try:
+                    kb, kbc = _load_hermes_kanban_api()
+                    if kb is None or kbc is None:
+                        self._warn_once(
+                            state,
+                            "ot_reopen_comment_failed",
+                            f"reverse: reopen comment for {key} unavailable "
+                            "(kanban API unavailable)",
+                        )
+                    else:
+                        with kbc.connect_closing(db_path=self.db_path) as conn:
+                            _SUPPRESS_TASK_HOOKS.add(task_id)
+                            try:
+                                kb.add_comment(
+                                    conn,
+                                    task_id,
+                                    author="opentodo",
+                                    body="Reopened in OpenTodo; reopen this card from the"
+                                    " dashboard",
+                                )
+                            finally:
+                                _SUPPRESS_TASK_HOOKS.discard(task_id)
+                        entry["ot_reopen_comment_at"] = now
+                except Exception as exc:  # noqa: BLE001 - never escape
+                    self._warn_once(
+                        state,
+                        "ot_reopen_comment_failed",
+                        f"reverse: reopen comment for {key} failed "
+                        f"({excerpt(f'{type(exc).__name__}: {exc}', 120, self.token)})",
+                    )
+            self._defer_ot_pending(entry, "reopen", safe_reason)
             changed = True
             self._save(state)
         if changed:
@@ -3193,6 +4475,19 @@ class SyncEngine:
                 if capped != [str(m) for m in seen]:
                     removed += max(0, len(seen) - len(capped))
                     entry["seen"] = capped
+            ot_bucket = state.get("ot_tasks")
+            if isinstance(ot_bucket, dict):
+                for ot_id in list(ot_bucket.keys()):
+                    item = ot_bucket.get(ot_id)
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        stamp = float(item.get("updated_at") or item.get("at") or 0)
+                    except (TypeError, ValueError):
+                        stamp = 0.0
+                    if now - stamp > gone_retention:
+                        del ot_bucket[ot_id]
+                        removed += 1
             return True
 
         result = self.state_store.mutate(prune)
@@ -3281,6 +4576,37 @@ class SyncEngine:
                 self.summary["errors"].append(msg)
                 self._log(f"board={board} bootstrap failed: {msg}")
                 stopped = True
+        reverse_enabled = (
+            bool(self.cfg.get("reverse_sync", True))
+            if reverse is None
+            else bool(reverse)
+        )
+        if (
+            not scoped
+            and not stopped
+            and reverse_enabled
+            and self._bootstrap_done(state)
+            and self._budget_left() > 0.3
+        ):
+            try:
+                self.ot_to_hermes_pass(state, project, board)
+            except _StopTick:
+                stopped = True
+            except McpError as exc:
+                if exc.auth:
+                    self._warn_auth(state, exc)
+                else:
+                    msg = excerpt(f"ot->hermes: {exc}", 160, self.token)
+                    self.summary["errors"].append(msg)
+                    self._log(f"board={board} ot->hermes failed: {msg}")
+                stopped = True
+            except Exception as exc:  # noqa: BLE001
+                msg = excerpt(
+                    f"ot->hermes: {type(exc).__name__}: {exc}", 160, self.token
+                )
+                self.summary["errors"].append(msg)
+                self._log(f"board={board} ot->hermes failed: {msg}")
+                stopped = True
         cards = [] if stopped else read_cards(db_path, task_id)
         if cards and self._seed_legacy_snapshots(state, cards, board):
             self._save(state)
@@ -3362,11 +4688,6 @@ class SyncEngine:
                 else:
                     self.summary["errors"].append(excerpt(str(exc), 160, self.token))
                 stopped = True
-        reverse_enabled = (
-            bool(self.cfg.get("reverse_sync", True))
-            if reverse is None
-            else bool(reverse)
-        )
         if (
             not scoped
             and not stopped
@@ -3419,6 +4740,13 @@ class SyncEngine:
                 "gone",
                 "reverse_completed",
                 "reverse_pending",
+                "ot_created",
+                "ot_updated",
+                "ot_commented",
+                "conflicts",
+                "reverse_reopened",
+                "ot_untick_ignored",
+                "section_noop",
             )
         ) or bool(self.summary.get("pruned"))
         if not stopped and activity:
@@ -3432,6 +4760,18 @@ class SyncEngine:
                 if self.summary.get("updated")
                 else ""
             )
+            extra_notes = ""
+            for note_key in (
+                "ot_created",
+                "ot_updated",
+                "ot_commented",
+                "conflicts",
+                "reverse_reopened",
+                "ot_untick_ignored",
+                "section_noop",
+            ):
+                if self.summary.get(note_key):
+                    extra_notes += f" {note_key}={self.summary[note_key]}"
             self._log(
                 f"board={board} created={self.summary['created']}{updated_note} "
                 f"moved={self.summary['moved']} "
@@ -3440,7 +4780,7 @@ class SyncEngine:
                 f"reverse_pending={self.summary['reverse_pending']} "
                 f"gone={self.summary['gone']} "
                 f"pending={self.summary['pending']} errors={self.summary['errors']}"
-                f"{pruned_note}"
+                f"{pruned_note}{extra_notes}"
             )
         return self.summary
 

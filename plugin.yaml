@@ -1,17 +1,22 @@
 name: opentodo-kanban-sync
 label: OpenTodo Kanban Mirror
 kind: standalone
-version: 0.3.0
+version: 0.4.0
 description: >
-  Mirrors every Hermes kanban card into OpenTodo's Agents workspace board
-  (project Kanban): creates an OpenTodo task per card assigned to the agent
-  account of the card's assignee, moves it between To do / In progress / Done
-  as the Hermes status changes, and mirrors Hermes card comments, block
-  reasons and completion summaries as OpenTodo comments. Reverse sync
-  (reverse_sync, default on): when a mirrored task is ticked completed in
-  OpenTodo, the matching Hermes card is completed through the Hermes kanban
-  API (skipped while the card is running). Hermes kanban stays the source of
-  truth and the history view.
+  Two-way sync between the Hermes kanban board and OpenTodo's Agents workspace
+  board (project Kanban). Hermes -> OpenTodo mirrors every card (with a one-time
+  bootstrap backfill): creates an OpenTodo task per card assigned to the agent
+  account of the card's assignee, moves it across the seven configurable
+  sections (Triage / Todo / Ready / In Progress / Blocked / Review / Done,
+  creating missing project sections when allowed), mirrors comments, block
+  reasons and completion summaries, edits title/description/priority/assignee
+  via update_tasks, and mirrors priorities. OpenTodo -> Hermes creates Hermes
+  cards for assigned open OpenTodo tasks, applies OpenTodo-only edits and
+  assignees via a three-way merge, posts OpenTodo comments to Hermes, completes
+  the matching Hermes card when the task is ticked done, reopens a Hermes card
+  that was reverse-completed when its OpenTodo task is unticked, and backfills
+  completed OpenTodo tasks once. Hermes kanban stays the source of truth and
+  wins conflicts; it remains the history view.
 author: MohamedElsiddig
 requires_hermes: ">=0.23.0"
 provides_hooks:
@@ -95,7 +100,7 @@ config_schema:
     type: dict
     default: {}
     label: Profile to OpenTodo assignee map
-    description: 'Hermes kanban assignee profile name → OpenTodo project member name, e.g. {"default": "Jarvis", "alfred": "Alfred"}.'
+    description: 'Hermes kanban assignee profile name → OpenTodo project member name, e.g. {"default": "Jarvis", "alfred": "Alfred"}. Reverse mapping (OpenTodo member → Hermes profile) is derived from this map, case-insensitive.'
   board:
     type: str
     default: "default"
@@ -134,17 +139,22 @@ config_schema:
       When true, a done card also calls complete_tasks on its OpenTodo task.
       Default false: completed OpenTodo tasks drop out of the open board listing
       (verified live), so the mirror moves the task to Done and comments the
-      result instead.
+      result instead. Hermes-side completions are never reopened from OpenTodo.
   reverse_sync:
     type: bool
     default: true
-    label: Reverse sync (OpenTodo done -> Hermes complete)
+    label: Two-way sync (OpenTodo <-> Hermes)
     description: >-
-      When true, a mirrored OpenTodo task that is completed on the OpenTodo side
-      completes its matching Hermes kanban card through the Hermes kanban API
-      (result text records the OpenTodo task id). Cards that are already done are
-      a no-op; cards currently running under a worker claim are deferred until
-      the claim is released. Hermes cards are never reopened.
+      When true, the OpenTodo side is also synced back to Hermes: assigned open
+      OpenTodo tasks get Hermes cards, OpenTodo-only edits/assignees apply, and
+      OpenTodo comments are posted to Hermes. Ticking a mirrored task done
+      completes its Hermes kanban card through the Hermes kanban API (result
+      text records the OpenTodo task id); unticking a task that was completed by
+      reverse sync reopens the Hermes card through the dashboard plugin API,
+      while Hermes-side completions are never reopened from OpenTodo. Cards
+      already done are a no-op; running cards are deferred until the claim is
+      released. Moves between open OpenTodo sections are a no-op (Hermes stays
+      authoritative).
   project_cache_ttl_seconds:
     type: number
     default: 900
@@ -157,13 +167,14 @@ config_schema:
     default: 30
     label: Write calls per minute
     description: >-
-      Token-bucket cap for OpenTodo write calls (create_tasks, move_tasks,
-      add_comment, complete_tasks) per minute; persisted in state across ticks.
+      Token-bucket cap for OpenTodo write calls (create_tasks, update_tasks,
+      move_tasks, add_comment, complete_tasks) per minute; persisted in state
+      across ticks.
   max_items_per_call:
     type: int
     default: 50
     label: Max items per write call
-    description: Maximum items batched into one create_tasks, move_tasks or complete_tasks call.
+    description: Maximum items batched into one create_tasks, update_tasks, move_tasks or complete_tasks call.
   daily_item_limit:
     type: int
     default: 1000
