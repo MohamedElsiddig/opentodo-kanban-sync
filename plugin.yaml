@@ -51,21 +51,46 @@ config_schema:
     default: ""
     label: Project id override
     description: Optional fixed project id; empty = resolve the project by workspace + name at runtime.
+  section_triage:
+    type: str
+    default: "Triage"
+    label: Triage section name
+    description: Section name for triage cards.
   section_todo:
     type: str
-    default: "To do"
-    label: To do section name
-    description: Section name for triage/todo/ready/scheduled cards.
+    default: "Todo"
+    label: Todo section name
+    description: Section name for todo and scheduled cards.
+  section_ready:
+    type: str
+    default: "Ready"
+    label: Ready section name
+    description: Section name for ready cards.
   section_in_progress:
     type: str
-    default: "In progress"
-    label: In progress section name
-    description: Section name for running/review/blocked cards.
+    default: "In Progress"
+    label: In Progress section name
+    description: Section name for running cards.
+  section_blocked:
+    type: str
+    default: "Blocked"
+    label: Blocked section name
+    description: Section name for blocked cards.
+  section_review:
+    type: str
+    default: "Review"
+    label: Review section name
+    description: Section name for review cards.
   section_done:
     type: str
     default: "Done"
     label: Done section name
-    description: Section name for completed cards.
+    description: Section name for done and archived cards.
+  section_order:
+    type: list
+    default: ["Triage", "Todo", "Ready", "In Progress", "Blocked", "Review", "Done"]
+    label: Section order
+    description: Order of the board sections, used when creating missing sections and listing resolved sections.
   assignee_map:
     type: dict
     default: {}

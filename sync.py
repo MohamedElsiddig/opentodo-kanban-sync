@@ -32,22 +32,29 @@ from typing import Any, Optional
 PLUGIN_DIR = Path(__file__).resolve().parent
 PLUGIN_NAME = "opentodo-kanban-sync"
 
-STATUS_TO_COLUMN = {
-    "triage": "todo",
+SECTION_KEYS = ("triage", "todo", "ready", "in_progress", "blocked", "review", "done")
+# scheduled cards live in Todo; archived cards live in Done.
+STATUS_TO_SECTION_KEY = {
+    "triage": "triage",
     "todo": "todo",
-    "ready": "todo",
+    "ready": "ready",
     "scheduled": "todo",
     "running": "in_progress",
-    "review": "in_progress",
-    "blocked": "in_progress",
+    "blocked": "blocked",
+    "review": "review",
     "done": "done",
+    "archived": "done",
 }
-
-COLUMN_SECTION_KEY = {
-    "todo": "section_todo",
-    "in_progress": "section_in_progress",
-    "done": "section_done",
-}
+DEFAULT_SECTION_ORDER = [
+    "Triage",
+    "Todo",
+    "Ready",
+    "In Progress",
+    "Blocked",
+    "Review",
+    "Done",
+]
+_SECTION_RENAMES = {"To do": "Todo", "In progress": "In Progress", "Done": "Done"}
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 DEFAULT_ASSIGNEE_MAP = {
@@ -64,9 +71,14 @@ DEFAULTS_FALLBACK = {
     "workspace": "Agents",
     "project_name": "Kanban",
     "project_id": "",
-    "section_todo": "To do",
-    "section_in_progress": "In progress",
+    "section_triage": "Triage",
+    "section_todo": "Todo",
+    "section_ready": "Ready",
+    "section_in_progress": "In Progress",
+    "section_blocked": "Blocked",
+    "section_review": "Review",
     "section_done": "Done",
+    "section_order": list(DEFAULT_SECTION_ORDER),
     "assignee_map": DEFAULT_ASSIGNEE_MAP,
     "board": "default",
     "state_file": "",
@@ -119,6 +131,7 @@ def data_dir() -> Path:
 def load_defaults(plugin_dir: Path = PLUGIN_DIR) -> dict:
     cfg = dict(DEFAULTS_FALLBACK)
     cfg["assignee_map"] = dict(DEFAULT_ASSIGNEE_MAP)
+    cfg["section_order"] = list(DEFAULT_SECTION_ORDER)
     try:
         raw = json.loads((Path(plugin_dir) / "config.defaults.json").read_text("utf-8"))
         if isinstance(raw, dict):
@@ -140,6 +153,17 @@ def normalize_config(cfg: Optional[dict]) -> dict:
         for k, v in out["assignee_map"].items()
         if str(k).strip() and str(v).strip()
     }
+    order = out.get("section_order")
+    if (
+        not isinstance(order, list)
+        or not order
+        or not all(isinstance(item, str) and item.strip() for item in order)
+    ):
+        order = list(DEFAULT_SECTION_ORDER)
+    out["section_order"] = [item.strip() for item in order]
+    for key in SECTION_KEYS:
+        fallback = str(DEFAULTS_FALLBACK[f"section_{key}"])
+        out[f"section_{key}"] = str(out.get(f"section_{key}") or "").strip() or fallback
     return out
 
 
@@ -564,6 +588,14 @@ class McpClient:
             )
         return structured
 
+    def list_tools(self) -> list[dict]:
+        self._ensure_initialized()
+        result = self._rpc("tools/list", {})
+        tools = result.get("tools") if isinstance(result, dict) else None
+        if not isinstance(tools, list):
+            return []
+        return [tool for tool in tools if isinstance(tool, dict)]
+
 
 # --------------------------------------------------------------------------
 # error classification: pacing, rate limits, absent task, stale project
@@ -887,7 +919,12 @@ def _open_ro(path: Path) -> sqlite3.Connection:
     return conn
 
 
-def read_cards(db_path: Path, task_id: Optional[str] = None) -> list[dict]:
+def read_cards(
+    db_path: Path,
+    task_id: Optional[str] = None,
+    *,
+    include_archived: bool = False,
+) -> list[dict]:
     conn = _open_ro(db_path)
     try:
         if task_id:
@@ -895,6 +932,11 @@ def read_cards(db_path: Path, task_id: Optional[str] = None) -> list[dict]:
                 "SELECT id, title, body, status, assignee, priority, result, completed_at,"
                 " created_at, current_run_id FROM tasks WHERE id = ?",
                 (task_id,),
+            ).fetchall()
+        elif include_archived:
+            rows = conn.execute(
+                "SELECT id, title, body, status, assignee, priority, result, completed_at,"
+                " created_at, current_run_id FROM tasks ORDER BY created_at ASC",
             ).fetchall()
         else:
             rows = conn.execute(
@@ -905,7 +947,7 @@ def read_cards(db_path: Path, task_id: Optional[str] = None) -> list[dict]:
         cards = []
         for row in rows:
             card = dict(row)
-            if card.get("status") == "archived":
+            if card.get("status") == "archived" and not include_archived:
                 continue
             cards.append(card)
         return cards
@@ -1040,6 +1082,51 @@ def build_description(card: dict, token: str = "") -> str:
     return f"{body}\n\n{tail}" if body else tail
 
 
+def hermes_priority_to_ot(value: Any) -> int:
+    # Hermes: int 0 is the default, higher is sooner. OpenTodo: 1 highest .. 4 default.
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return 4
+    if num >= 3:
+        return 1
+    if num == 2:
+        return 2
+    if num == 1:
+        return 3
+    return 4
+
+
+def ot_priority_to_hermes(value: Any) -> int:
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return {1: 3, 2: 2, 3: 1, 4: 0}.get(num, 0)
+
+
+def hermes_snapshot(card: dict, token: str = "") -> dict:
+    try:
+        priority = int(card.get("priority") or 0)
+    except (TypeError, ValueError):
+        priority = 0
+    return {
+        "title": excerpt(card.get("title") or "(untitled)", 500, token) or "(untitled)",
+        "body": excerpt(card.get("body") or "", 800, token),
+        "priority": priority,
+        "assignee": canonical_assignee(card.get("assignee")),
+    }
+
+
+def ot_snapshot(card: dict, token: str = "", ot_assignee: Any = None) -> dict:
+    return {
+        "title": excerpt(card.get("title") or "(untitled)", 500, token) or "(untitled)",
+        "description": build_description(card, token),
+        "priority": hermes_priority_to_ot(card.get("priority")),
+        "assignee": ot_assignee,
+    }
+
+
 # --------------------------------------------------------------------------
 # sync engine
 # --------------------------------------------------------------------------
@@ -1083,6 +1170,7 @@ class SyncEngine:
         )
         self.summary: dict = {
             "created": 0,
+            "updated": 0,
             "moved": 0,
             "commented": 0,
             "completed": 0,
@@ -1095,10 +1183,13 @@ class SyncEngine:
             "reverse_noop": 0,
             "paced": 0,
             "rate_limited": 0,
+            "section_missing": 0,
         }
         self._warned_logged: set = set()
         self._baseline: Optional[dict] = None
         self._changed_this_tick = False
+        self._section_missing_seen: set = set()
+        self._bootstrap_failed_keys: set = set()
 
     # ---- helpers -----------------------------------------------------------
     def _log(self, message: str) -> None:
@@ -1113,10 +1204,45 @@ class SyncEngine:
     def _budget_left(self) -> float:
         return self.deadline - time.monotonic()
 
-    def _section_name(self, column: str) -> str:
-        return str(
-            self.cfg.get(COLUMN_SECTION_KEY.get(column, "section_todo")) or "To do"
-        )
+    def _note_section_missing(self, ctx: dict) -> None:
+        ctx["section_missing"] = True
+        key = ctx.get("key")
+        if key is not None:
+            if key in self._section_missing_seen:
+                return
+            self._section_missing_seen.add(key)
+        self.summary["section_missing"] = self.summary.get("section_missing", 0) + 1
+
+    def _section_name(self, key: str) -> str:
+        fallback = DEFAULTS_FALLBACK.get(f"section_{key}") or key
+        return str(self.cfg.get(f"section_{key}") or "").strip() or str(fallback)
+
+    def _ordered_section_names(self) -> list[str]:
+        default_to_key = {
+            str(DEFAULTS_FALLBACK[f"section_{k}"]): k for k in SECTION_KEYS
+        }
+        configured = [self._section_name(k) for k in SECTION_KEYS]
+        out: list[str] = []
+        seen: set[str] = set()
+
+        def add(name: str) -> None:
+            if name and name not in seen:
+                seen.add(name)
+                out.append(name)
+
+        for entry in self.cfg.get("section_order") or DEFAULT_SECTION_ORDER:
+            raw = str(entry or "").strip()
+            if not raw:
+                continue
+            if raw in configured:
+                add(raw)
+            elif raw in default_to_key:
+                add(self._section_name(default_to_key[raw]))
+            else:
+                add(raw)
+        for name in configured:
+            add(name)
+        return out
 
     def _assignee_for(self, profile: Optional[str]) -> Optional[str]:
         if not profile:
@@ -1263,6 +1389,31 @@ class SyncEngine:
             return op(project)
 
     # ---- project / sections ------------------------------------------------
+    def _migrate_v040_sections(self, state: dict) -> bool:
+        meta = state.setdefault("meta", {})
+        migrations = meta.setdefault("migrations", {})
+        if migrations.get("v040_sections"):
+            return False
+        tasks = state.get("tasks")
+        if isinstance(tasks, dict):
+            for entry in tasks.values():
+                if not isinstance(entry, dict):
+                    continue
+                section = entry.get("section")
+                if section in _SECTION_RENAMES:
+                    entry["section"] = _SECTION_RENAMES[section]
+                if (
+                    entry.get("status") == "archived"
+                    or entry.get("last_status") == "archived"
+                ):
+                    entry["section"] = self._section_name("done")
+        project = state.get("project")
+        if isinstance(project, dict):
+            project.pop("sections", None)
+            project["resolved_at"] = 0
+        migrations["v040_sections"] = True
+        return True
+
     def _invalidate_project(self, state: dict) -> None:
         project = state.get("project")
         if not isinstance(project, dict):
@@ -1271,6 +1422,89 @@ class SyncEngine:
         project.pop("sections", None)
         project["resolved_at"] = 0
         self._save(state)
+
+    def _server_tools(self, state: dict, client: Any) -> dict:
+        meta = state.setdefault("meta", {})
+        cached = meta.get("server_tools")
+        ttl = self._cfg_float("project_cache_ttl_seconds", 900)
+        if isinstance(cached, dict):
+            try:
+                age = time.time() - float(cached.get("at") or 0)
+            except (TypeError, ValueError):
+                age = ttl + 1
+            if age < ttl:
+                return cached
+        lister = getattr(client, "list_tools", None)
+        tools: Optional[list] = None
+        if callable(lister):
+            try:
+                tools = lister() or []
+            except McpError as exc:
+                if exc.auth:
+                    raise
+                if exc.budget:
+                    raise _StopTick("budget")
+                if is_rate_limited_error(exc):
+                    self._record_rate_limit(state, retry_after_seconds(exc))
+                    raise _StopTick("rate_limited")
+            except Exception:
+                tools = None
+        if tools is None:
+            # Do not cache a failed lookup as "server lacks the tools".
+            return {
+                "create_project": False,
+                "create_sections": False,
+                "at": int(time.time()),
+            }
+        names = {
+            str(tool.get("name") or "") for tool in tools if isinstance(tool, dict)
+        }
+        info = {
+            "create_project": "create_project" in names,
+            "create_sections": "create_sections" in names,
+            "at": int(time.time()),
+        }
+        meta["server_tools"] = info
+        self._save(state)
+        return info
+
+    @staticmethod
+    def _find_project(projects: Any, wanted_id: str, name: str) -> Optional[dict]:
+        for proj in projects or []:
+            if not isinstance(proj, dict):
+                continue
+            pname = str(((proj.get("untrusted_text") or {}).get("name")) or "").strip()
+            if wanted_id and proj.get("id") == wanted_id:
+                return proj
+            if not wanted_id and pname == name:
+                return proj
+        return None
+
+    @staticmethod
+    def _sections_map(match: dict) -> dict:
+        sections: dict = {}
+        for sec in match.get("sections") or []:
+            if isinstance(sec, dict):
+                sec_name = str(
+                    ((sec.get("untrusted_text") or {}).get("name")) or ""
+                ).strip()
+                if sec_name and sec.get("id"):
+                    sections[sec_name] = sec["id"]
+        return sections
+
+    def _creation_attempt_due(self, state: dict, key: str) -> bool:
+        meta = state.setdefault("meta", {})
+        backoff = max(0.0, self._cfg_float("retry_backoff_seconds", 15))
+        now = time.time()
+        try:
+            last = float(meta.get(key) or 0)
+        except (TypeError, ValueError):
+            last = 0.0
+        if now - last < backoff:
+            return False
+        meta[key] = int(now)
+        self._save(state)
+        return True
 
     def resolve_project(self, state: dict, client: Any, force: bool = False) -> dict:
         cached = state.get("project") or {}
@@ -1290,51 +1524,118 @@ class SyncEngine:
                 and (not wanted_id or cached.get("id") == wanted_id)
                 and cached.get("name", name) == name
                 and all(
-                    self._section_name(c) in sections
-                    for c in ("todo", "in_progress", "done")
+                    sec_name in sections for sec_name in self._ordered_section_names()
                 )
             ):
                 return cached
         res = self._call_tool(state, client, "list_projects", {"workspace": workspace})
-        projects = res.get("projects") or []
-        match = None
-        for proj in projects:
-            if not isinstance(proj, dict):
-                continue
-            pname = str(((proj.get("untrusted_text") or {}).get("name")) or "").strip()
-            if wanted_id and proj.get("id") == wanted_id:
-                match = proj
-                break
-            if not wanted_id and pname == name:
-                match = proj
-                break
+        match = self._find_project(res.get("projects"), wanted_id, name)
+        if not match and not wanted_id:
+            tools = self._server_tools(state, client)
+            if tools.get("create_project") and self._creation_attempt_due(
+                state, "create_project_attempt_at"
+            ):
+                try:
+                    self._write_call(
+                        state,
+                        "create_project",
+                        {"workspace": workspace, "name": name},
+                        1,
+                    )
+                except _StopTick:
+                    raise
+                except McpError as exc:
+                    if exc.auth:
+                        raise
+                    self._warn_once(
+                        state,
+                        "create_project_failed",
+                        f"create_project failed: {excerpt(str(exc), 200, self.token)}",
+                    )
+                else:
+                    state.setdefault("meta", {}).pop("create_project_attempt_at", None)
+                    res = self._call_tool(
+                        state, client, "list_projects", {"workspace": workspace}
+                    )
+                    match = self._find_project(res.get("projects"), wanted_id, name)
         if not match:
-            raise McpError(
+            self._warn_once(
+                state,
+                "missing_project",
                 f"OpenTodo project {wanted_id or (workspace + '/' + name)!r} not found"
+                " — an owner account must create it in the OpenTodo workspace"
+                " (agent tokens may lack create_project)",
             )
-        sections: dict = {}
-        for sec in match.get("sections") or []:
-            if isinstance(sec, dict):
-                sec_name = str(
-                    ((sec.get("untrusted_text") or {}).get("name")) or ""
-                ).strip()
-                if sec_name and sec.get("id"):
-                    sections[sec_name] = sec["id"]
-        missing = [
-            self._section_name(c)
-            for c in ("todo", "in_progress", "done")
-            if self._section_name(c) not in sections
-        ]
+            self._save(state)
+            raise _StopTick("project_missing")
+        sections = self._sections_map(match)
+        required = self._ordered_section_names()
+        missing = [sec_name for sec_name in required if sec_name not in sections]
         if missing:
-            raise McpError(
-                f"OpenTodo project {match.get('id')} is missing sections: {', '.join(missing)}"
+            tools = self._server_tools(state, client)
+            if tools.get("create_sections") and self._creation_attempt_due(
+                state, "create_sections_attempt_at"
+            ):
+                try:
+                    self._write_call(
+                        state,
+                        "create_sections",
+                        {
+                            "project_id": match["id"],
+                            "items": [
+                                {"name": sec_name, "position": required.index(sec_name)}
+                                for sec_name in missing
+                            ],
+                        },
+                        len(missing),
+                    )
+                except _StopTick:
+                    raise
+                except McpError as exc:
+                    if exc.auth:
+                        raise
+                    self._warn_once(
+                        state,
+                        "create_sections_failed",
+                        f"create_sections failed: {excerpt(str(exc), 200, self.token)}",
+                    )
+                else:
+                    state.setdefault("meta", {}).pop("create_sections_attempt_at", None)
+                    res = self._call_tool(
+                        state, client, "list_projects", {"workspace": workspace}
+                    )
+                    refreshed = None
+                    for proj in res.get("projects") or []:
+                        if isinstance(proj, dict) and proj.get("id") == match.get("id"):
+                            refreshed = proj
+                            break
+                    if refreshed is not None:
+                        match = refreshed
+                        sections = self._sections_map(match)
+            missing = [sec_name for sec_name in required if sec_name not in sections]
+        if missing:
+            self._warn_once(
+                state,
+                "missing_sections",
+                f"OpenTodo project {match.get('id')} is missing sections: "
+                f"{', '.join(missing)} — an owner account must create them in the"
+                " project board (REST POST /api/v1/sections"
+                " {name, project_id, position}); agent tokens cannot create sections",
             )
+            self._save(state)
+        ordered: dict = {}
+        for sec_name in required:
+            if sec_name in sections:
+                ordered[sec_name] = sections[sec_name]
+        for sec_name, sec_id in sections.items():
+            if sec_name not in ordered:
+                ordered[sec_name] = sec_id
         resolved = {
             "id": match.get("id"),
             "name": name,
             "workspace": workspace,
             "workspace_id": match.get("workspace_id"),
-            "sections": sections,
+            "sections": ordered,
             "resolved_at": int(time.time()),
         }
         state["project"] = resolved
@@ -1431,6 +1732,11 @@ class SyncEngine:
             return True
         if str(card.get("title") or "") != str(entry.get("gone_title") or ""):
             return True
+        if (
+            isinstance(entry.get("hsnap"), dict)
+            and hermes_snapshot(card, self.token) != entry["hsnap"]
+        ):
+            return True
         try:
             if read_comments(
                 self.db_path, card["id"], int(entry.get("last_comment_id") or 0)
@@ -1440,7 +1746,9 @@ class SyncEngine:
             pass
         return False
 
-    def _card_needs_sync(self, entry: Optional[dict], card: dict, column: str) -> bool:
+    def _card_needs_sync(
+        self, entry: Optional[dict], card: dict, section_key: str
+    ) -> bool:
         if entry is None or not entry.get("ot_id"):
             return True
         if self._is_reopen(entry, card):
@@ -1453,7 +1761,7 @@ class SyncEngine:
             return True
         if entry.get("last_status") != card.get("status"):
             return True
-        if entry.get("section") != self._section_name(column):
+        if entry.get("section") != self._section_name(section_key):
             return True
         if (
             card.get("status") == "done"
@@ -1474,6 +1782,14 @@ class SyncEngine:
                 return True
         except Exception:
             pass
+        if (
+            entry.get("ot_id")
+            and not entry.get("completed")
+            and not entry.get("gone")
+            and isinstance(entry.get("hsnap"), dict)
+            and hermes_snapshot(card, self.token) != entry["hsnap"]
+        ):
+            return True
         return False
 
     def sync_card(
@@ -1488,18 +1804,22 @@ class SyncEngine:
             self._mark_pending(state, ctx["entry"], exc)
             ctx["failed"] = True
 
-    def _finalize_card(self, state: dict, ctx: dict) -> None:
+    def _finalize_card(self, state: dict, ctx: dict, save: bool = True) -> None:
         entry = ctx["entry"]
+        token = self.token
         entry["last_status"] = ctx["status"]
         entry["status"] = ctx["status"]
-        entry["section"] = ctx["section_name"]
+        entry["section"] = ctx.get("section_target")
         entry["assignee"] = ctx["ot_assignee"]
         entry["pending"] = False
         entry.pop("last_error", None)
         entry.pop("attempts", None)
         entry.pop("next_retry_at", None)
         entry["synced_at"] = int(time.time())
-        self._save(state)
+        entry["snap"] = ot_snapshot(ctx["card"], token, ctx.get("ot_assignee"))
+        entry["hsnap"] = hermes_snapshot(ctx["card"], token)
+        if save:
+            self._save(state)
 
     @staticmethod
     def _item_result(results: Any, index: int, expected_id: Any) -> Optional[dict]:
@@ -1509,7 +1829,7 @@ class SyncEngine:
             item = results[index]
             if isinstance(item, dict):
                 rid = item.get("id")
-                if rid is None or str(rid) == str(expected_id):
+                if expected_id is None or rid is None or str(rid) == str(expected_id):
                     return item
         for item in results:
             if isinstance(item, dict) and str(item.get("id")) == str(expected_id):
@@ -1557,8 +1877,8 @@ class SyncEngine:
             if status == "archived":
                 self.summary["skipped"] += 1
                 continue
-            column = STATUS_TO_COLUMN.get(status, "todo")
-            section_name = self._section_name(column)
+            section_key = STATUS_TO_SECTION_KEY.get(status, "todo")
+            section_name = self._section_name(section_key)
             profile = canonical_assignee(card.get("assignee"))
             ot_assignee = self._assignee_for(profile)
             title = (
@@ -1601,8 +1921,11 @@ class SyncEngine:
                     "key": key,
                     "entry": entry,
                     "status": status,
-                    "column": column,
+                    "section_key": section_key,
                     "section_name": section_name,
+                    "section_target": section_name
+                    if (project.get("sections") or {}).get(section_name)
+                    else None,
                     "profile": profile,
                     "ot_assignee": ot_assignee,
                     "title": title,
@@ -1627,9 +1950,30 @@ class SyncEngine:
         if need_create:
             self._create_cards(state, project, need_create, board)
         self._move_cards(state, project, active)
+        self._update_cards(state, active)
         need_complete = self._comment_cards(state, project, active, board)
         if need_complete:
             self._complete_cards(state, project, need_complete)
+
+    def _create_request_id(self, board: str, chunk: list[dict], use_batch: bool) -> str:
+        if use_batch:
+
+            def batch_key(c: dict) -> str:
+                key = c["key"]
+                if c["entry"].get("recreated"):
+                    key += f"-r{int(c['entry']['recreated'])}"
+                return key
+
+            keys = "\n".join(sorted(batch_key(c) for c in chunk))
+            digest = hashlib.sha1(keys.encode("utf-8")).hexdigest()[:24]
+            full = f"hermes-kanban-{board}-batch-{digest}"
+            return _bounded_request_id(full)
+        ctx = chunk[0]
+        suffix = ""
+        if ctx["entry"].get("recreated"):
+            suffix = f"-r{int(ctx['entry']['recreated'])}"
+        full = f"hermes-kanban-{board}-{ctx['task_id']}{suffix}"
+        return _bounded_request_id(full, suffix)
 
     def _create_cards(
         self, state: dict, project: dict, need_create: list[dict], board: str
@@ -1639,37 +1983,23 @@ class SyncEngine:
         use_batch = len(need_create) >= 2
         for start in range(0, len(need_create), max_items):
             chunk = need_create[start : start + max_items]
-            if use_batch:
-
-                def batch_key(c: dict) -> str:
-                    key = c["key"]
-                    if c["entry"].get("recreated"):
-                        key += f"-r{int(c['entry']['recreated'])}"
-                    return key
-
-                keys = "\n".join(sorted(batch_key(c) for c in chunk))
-                digest = hashlib.sha1(keys.encode("utf-8")).hexdigest()[:24]
-                full = f"hermes-kanban-{board}-batch-{digest}"
-                request_id = _bounded_request_id(full)
-            else:
-                ctx = chunk[0]
-                suffix = ""
-                if ctx["entry"].get("recreated"):
-                    suffix = f"-r{int(ctx['entry']['recreated'])}"
-                full = f"hermes-kanban-{board}-{ctx['task_id']}{suffix}"
-                request_id = _bounded_request_id(full, suffix)
+            request_id = self._create_request_id(board, chunk, use_batch)
 
             def build_items(proj: dict, chunk: list[dict] = chunk) -> list[dict]:
                 items: list[dict] = []
                 for c in chunk:
                     item = {
                         "project_id": proj["id"],
-                        "section_id": (proj.get("sections") or {}).get(
-                            c["section_name"]
-                        ),
                         "title": c["title"],
                         "description": build_description(c["card"], token),
+                        "priority": hermes_priority_to_ot(c["card"].get("priority")),
                     }
+                    if c.get("section_target"):
+                        section_id = (proj.get("sections") or {}).get(
+                            c["section_target"]
+                        )
+                        if section_id:
+                            item["section_id"] = section_id
                     if c["ot_assignee"]:
                         item["assignee"] = c["ot_assignee"]
                     items.append(item)
@@ -1680,7 +2010,9 @@ class SyncEngine:
                     (
                         c["key"],
                         proj.get("id"),
-                        (proj.get("sections") or {}).get(c["section_name"]),
+                        (proj.get("sections") or {}).get(c["section_target"])
+                        if c.get("section_target")
+                        else None,
                     )
                     for c in chunk
                 )
@@ -1732,10 +2064,15 @@ class SyncEngine:
                     and status_val not in ("error", "failed")
                 )
                 if ok:
-                    c["entry"]["ot_id"] = str(rid)
-                    c["entry"]["section"] = c["section_name"]
-                    c["entry"]["title"] = c["title"]
-                    c["entry"]["assignee"] = c["ot_assignee"]
+                    entry = c["entry"]
+                    entry["ot_id"] = str(rid)
+                    entry["section"] = c.get("section_target")
+                    entry["title"] = c["title"]
+                    entry["assignee"] = c["ot_assignee"]
+                    entry["snap"] = ot_snapshot(c["card"], token, c["ot_assignee"])
+                    entry["hsnap"] = hermes_snapshot(c["card"], token)
+                    if c.get("section_target") is None:
+                        self._note_section_missing(c)
                     self.summary["created"] += 1
                 else:
                     detail = ""
@@ -1756,7 +2093,13 @@ class SyncEngine:
             if ctx["failed"]:
                 continue
             entry = ctx["entry"]
-            if not entry.get("ot_id") or entry.get("section") == ctx["section_name"]:
+            if not entry.get("ot_id"):
+                continue
+            if ctx.get("section_target") is None:
+                entry["section"] = None
+                self._note_section_missing(ctx)
+                continue
+            if entry.get("section") == ctx["section_name"]:
                 continue
             name = ctx["section_name"]
             if name not in groups:
@@ -1783,7 +2126,10 @@ class SyncEngine:
                     proj: dict,
                     chunk: list[dict] = chunk,
                     section_name: str = section_name,
-                ) -> dict:
+                ) -> Optional[dict]:
+                    section_id = (proj.get("sections") or {}).get(section_name)
+                    if not section_id:
+                        return None
                     ids = [str(c["entry"]["ot_id"]) for c in chunk]
                     return self._write_call(
                         state,
@@ -1791,9 +2137,7 @@ class SyncEngine:
                         {
                             "ids": ids,
                             "project_id": proj["id"],
-                            "section_id": (proj.get("sections") or {}).get(
-                                section_name
-                            ),
+                            "section_id": section_id,
                         },
                         len(ids),
                     )
@@ -1820,6 +2164,13 @@ class SyncEngine:
                     self._mark_batch_pending(state, chunk, exc)
                     continue
 
+                if res is None:
+                    for c in chunk:
+                        c["entry"]["section"] = None
+                        self._note_section_missing(c)
+                    self._save(state)
+                    continue
+
                 results = res.get("results") if isinstance(res, dict) else None
                 for i, c in enumerate(chunk):
                     expected = c["entry"].get("ot_id")
@@ -1838,6 +2189,92 @@ class SyncEngine:
                         self._mark_pending(state, c["entry"], err)
                         c["failed"] = True
                 self._save(state)
+
+    def _update_cards(self, state: dict, active: list[dict]) -> None:
+        token = self.token
+        queue: list[dict] = []
+        for ctx in active:
+            if ctx["failed"]:
+                continue
+            entry = ctx["entry"]
+            if not entry.get("ot_id") or entry.get("gone") or entry.get("completed"):
+                continue
+            snap = entry.get("hsnap")
+            if not isinstance(snap, dict):
+                continue
+            cur = hermes_snapshot(ctx["card"], token)
+            if cur == snap:
+                continue
+            item: dict = {"id": str(entry["ot_id"])}
+            if snap.get("title") != cur["title"]:
+                item["title"] = cur["title"]
+            if snap.get("body") != cur["body"]:
+                item["description"] = build_description(ctx["card"], token)
+            if snap.get("priority") != cur["priority"]:
+                item["priority"] = hermes_priority_to_ot(ctx["card"].get("priority"))
+            if snap.get("assignee") != cur["assignee"]:
+                # Q4: null clears the OpenTodo assignee (profile unmapped or cleared).
+                item["assignee"] = ctx.get("ot_assignee")
+            if len(item) > 1:
+                queue.append({"ctx": ctx, "item": item, "cur": cur})
+        if not queue:
+            return
+        max_items = max(1, int(self._cfg_float("max_items_per_call", 50)))
+        for start in range(0, len(queue), max_items):
+            chunk = queue[start : start + max_items]
+            if self._budget_left() <= 0.3:
+                raise _StopTick("budget")
+            items = [c["item"] for c in chunk]
+            try:
+                res = self._write_call(
+                    state, "update_tasks", {"items": items}, len(items)
+                )
+            except _StopTick:
+                raise
+            except McpError as exc:
+                if exc.auth:
+                    raise
+                if exc.budget and not getattr(exc, "paced", False):
+                    self._mark_batch_pending(state, [c["ctx"] for c in chunk], exc)
+                    raise _StopTick("budget")
+                for c in chunk:
+                    ctx = c["ctx"]
+                    entry = ctx["entry"]
+                    ot_id = entry.get("ot_id")
+                    if ot_id and is_absent_error(exc, str(ot_id)):
+                        self._mark_gone(state, entry, ctx["card"], exc)
+                    else:
+                        self._mark_pending(state, entry, exc)
+                    ctx["failed"] = True
+                continue
+            except Exception as exc:  # noqa: BLE001 - never escape
+                self._mark_batch_pending(state, [c["ctx"] for c in chunk], exc)
+                continue
+            results = res.get("results") if isinstance(res, dict) else None
+            for i, c in enumerate(chunk):
+                ctx = c["ctx"]
+                entry = ctx["entry"]
+                expected = entry.get("ot_id")
+                result = self._item_result(results, i, expected)
+                if self._item_ok(result, expected):
+                    entry["snap"] = ot_snapshot(
+                        ctx["card"], token, ctx.get("ot_assignee")
+                    )
+                    entry["hsnap"] = c["cur"]
+                    entry["title"] = c["cur"]["title"]
+                    entry["assignee"] = ctx.get("ot_assignee")
+                    self.summary["updated"] += 1
+                else:
+                    detail = ""
+                    if isinstance(result, dict):
+                        detail = result.get("error") or result.get("message") or ""
+                    err = McpError(
+                        f"update_tasks item failed: {detail or 'no result'}",
+                        code="update",
+                    )
+                    self._mark_pending(state, entry, err)
+                    ctx["failed"] = True
+            self._save(state)
 
     def _comment_cards(
         self,
@@ -2067,6 +2504,324 @@ class SyncEngine:
         if len(self.summary["errors"]) < 5:
             self.summary["errors"].append(excerpt(str(exc), 160, self.token))
         self._save(state)
+
+    # ---- first-run bootstrap/backfill --------------------------------------
+    @staticmethod
+    def _bootstrap_done(state: dict) -> bool:
+        return bool(((state.get("meta") or {}).get("bootstrap") or {}).get("done"))
+
+    def _bootstrap_ctx(
+        self, card: dict, entry: dict, board: str, project: dict
+    ) -> dict:
+        token = self.token
+        task_id = str(card["id"])
+        status = str(card.get("status") or "").strip()
+        section_key = STATUS_TO_SECTION_KEY.get(status, "todo")
+        section_name = self._section_name(section_key)
+        profile = canonical_assignee(card.get("assignee"))
+        return {
+            "card": card,
+            "task_id": task_id,
+            "key": f"{board}:{task_id}",
+            "entry": entry,
+            "status": status,
+            "section_key": section_key,
+            "section_name": section_name,
+            "section_target": section_name
+            if (project.get("sections") or {}).get(section_name)
+            else None,
+            "profile": profile,
+            "ot_assignee": self._assignee_for(profile),
+            "title": excerpt(card.get("title") or "(untitled)", 500, token)
+            or "(untitled)",
+            "failed": False,
+        }
+
+    def _bootstrap_complete(
+        self, state: dict, board: str, candidates: list[dict]
+    ) -> bool:
+        if not candidates:
+            return True
+        max_items = max(1, int(self._cfg_float("max_items_per_call", 50)))
+        token = self.token
+        for start in range(0, len(candidates), max_items):
+            chunk = [
+                c
+                for c in candidates[start : start + max_items]
+                if not c["failed"]
+                and c["entry"].get("ot_id")
+                and not c["entry"].get("gone")
+            ]
+            if not chunk:
+                continue
+            if self._budget_left() <= 0.5:
+                raise _StopTick("budget")
+            ids = [str(c["entry"]["ot_id"]) for c in chunk]
+            try:
+                res = self._write_call(state, "complete_tasks", {"ids": ids}, len(ids))
+            except _StopTick:
+                raise
+            except McpError as exc:
+                if exc.auth:
+                    raise
+                if exc.budget and not getattr(exc, "paced", False):
+                    self._mark_batch_pending(state, chunk, exc)
+                    raise _StopTick("budget")
+                failed_other = False
+                for c in chunk:
+                    ot_id = c["entry"].get("ot_id")
+                    if ot_id and is_absent_error(exc, ot_id):
+                        self._mark_gone(state, c["entry"], c["card"], exc)
+                    else:
+                        self._mark_pending(state, c["entry"], exc)
+                        failed_other = True
+                    c["failed"] = True
+                    self._bootstrap_failed_keys.add(c["key"])
+                if failed_other:
+                    self._log(
+                        f"board={board} bootstrap complete_tasks failed: "
+                        f"{excerpt(str(exc), 200, token)}"
+                    )
+                    return False
+                continue
+            except Exception as exc:  # noqa: BLE001
+                self._mark_batch_pending(state, chunk, exc)
+                for c in chunk:
+                    self._bootstrap_failed_keys.add(c["key"])
+                self._log(
+                    f"board={board} bootstrap complete_tasks failed: "
+                    f"{excerpt(f'{type(exc).__name__}: {exc}', 200, token)}"
+                )
+                return False
+            results = res.get("results") if isinstance(res, dict) else None
+            for i, c in enumerate(chunk):
+                expected = c["entry"].get("ot_id")
+                result = self._item_result(results, i, expected)
+                if self._item_ok(result, expected):
+                    c["entry"]["completed"] = True
+                    self.summary["completed"] += 1
+                    self._finalize_card(state, c, save=False)
+                else:
+                    detail = ""
+                    if isinstance(result, dict):
+                        detail = result.get("error") or result.get("message") or ""
+                    err = McpError(
+                        f"complete_tasks item failed: {detail or 'no result'}",
+                        code="complete",
+                    )
+                    self._mark_pending(state, c["entry"], err)
+                    c["failed"] = True
+                    self._bootstrap_failed_keys.add(c["key"])
+            self._save(state)
+        return True
+
+    def _bootstrap(self, state: dict, project: dict, board: str, db_path: Path) -> bool:
+        token = self.token
+        now = time.time()
+        cards = read_cards(db_path, include_archived=True)
+        try:
+            adopt_index = self._adopt_index(self.client, project["id"], state)
+        except _StopTick:
+            raise
+        except McpError as exc:
+            if exc.auth:
+                raise
+            msg = excerpt(f"bootstrap adopt list_tasks: {exc}", 160, token)
+            self.summary["errors"].append(msg)
+            self._warn_once(
+                state,
+                "bootstrap_adopt_failed",
+                f"board={board} bootstrap adoption failed: {msg}",
+            )
+            return False
+        tasks = state.setdefault("tasks", {})
+        create_candidates: list[dict] = []
+        completion_queue: list[dict] = []
+        for card in cards:
+            task_id = str(card["id"])
+            key = f"{board}:{task_id}"
+            entry = tasks.get(key)
+            if isinstance(entry, dict) and entry.get("ot_id"):
+                status = str(card.get("status") or "").strip()
+                if (
+                    status in ("done", "archived")
+                    and not entry.get("adopted")
+                    and not entry.get("completed")
+                    and not entry.get("gone")
+                    and not entry.get("rev_done")
+                ):
+                    try:
+                        retry_due = float(entry.get("next_retry_at") or 0) <= now
+                    except (TypeError, ValueError):
+                        retry_due = True
+                    if retry_due:
+                        completion_queue.append(
+                            self._bootstrap_ctx(card, entry, board, project)
+                        )
+                continue
+            title = (
+                excerpt(card.get("title") or "(untitled)", 500, token) or "(untitled)"
+            )
+            if self._adopt_match(adopt_index, task_id, title):
+                continue
+            if isinstance(entry, dict):
+                try:
+                    if float(entry.get("next_retry_at") or 0) > now:
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            else:
+                entry = {
+                    "ot_id": None,
+                    "status": None,
+                    "section": None,
+                    "seen": [],
+                    "last_comment_id": 0,
+                    "pending": False,
+                }
+                tasks[key] = entry
+            create_candidates.append(self._bootstrap_ctx(card, entry, board, project))
+        if create_candidates:
+            self._save(state)
+
+        max_items = max(1, int(self._cfg_float("max_items_per_call", 50)))
+        use_batch = len(create_candidates) >= 2
+        for start in range(0, len(create_candidates), max_items):
+            chunk = create_candidates[start : start + max_items]
+            if self._budget_left() <= 0.5:
+                raise _StopTick("budget")
+            rid = self._create_request_id(board, chunk, use_batch)
+            items: list[dict] = []
+            for c in chunk:
+                item = {
+                    "project_id": project["id"],
+                    "title": c["title"],
+                    "description": build_description(c["card"], token),
+                    "priority": hermes_priority_to_ot(c["card"].get("priority")),
+                }
+                if c["ot_assignee"]:
+                    item["assignee"] = c["ot_assignee"]
+                if c["section_target"]:
+                    section_id = (project.get("sections") or {}).get(
+                        c["section_target"]
+                    )
+                    if section_id:
+                        item["section_id"] = section_id
+                items.append(item)
+            try:
+                res = self._write_call(
+                    state,
+                    "create_tasks",
+                    {"client_request_id": rid, "items": items},
+                    len(items),
+                )
+            except _StopTick:
+                raise
+            except McpError as exc:
+                if exc.auth:
+                    raise
+                if exc.budget and not getattr(exc, "paced", False):
+                    self._mark_batch_pending(state, chunk, exc)
+                    raise _StopTick("budget")
+                self._mark_batch_pending(state, chunk, exc)
+                for c in chunk:
+                    self._bootstrap_failed_keys.add(c["key"])
+                self._log(
+                    f"board={board} bootstrap create_tasks failed: "
+                    f"{excerpt(str(exc), 200, token)}"
+                )
+                return False
+            except Exception as exc:  # noqa: BLE001
+                self._mark_batch_pending(state, chunk, exc)
+                for c in chunk:
+                    self._bootstrap_failed_keys.add(c["key"])
+                self._log(
+                    f"board={board} bootstrap create_tasks failed: "
+                    f"{excerpt(f'{type(exc).__name__}: {exc}', 200, token)}"
+                )
+                return False
+            results = res.get("results") if isinstance(res, dict) else None
+            for i, c in enumerate(chunk):
+                result = self._item_result(results, i, None)
+                if (
+                    self._item_ok(result, None)
+                    and isinstance(result, dict)
+                    and result.get("id")
+                ):
+                    entry = c["entry"]
+                    entry["ot_id"] = str(result.get("id"))
+                    entry["status"] = c["status"]
+                    entry["last_status"] = c["status"]
+                    entry["section"] = c["section_target"]
+                    entry["assignee"] = c["ot_assignee"]
+                    entry["completed"] = False
+                    entry["seen"] = [f"status:{c['status']}"]
+                    entry["last_comment_id"] = 0
+                    entry["title"] = c["title"]
+                    entry["synced_at"] = int(time.time())
+                    entry["snap"] = ot_snapshot(c["card"], token, c["ot_assignee"])
+                    entry["hsnap"] = hermes_snapshot(c["card"], token)
+                    entry["pending"] = False
+                    entry.pop("last_error", None)
+                    entry.pop("attempts", None)
+                    entry.pop("next_retry_at", None)
+                    if c["section_target"] is None:
+                        self._note_section_missing(c)
+                    self.summary["created"] += 1
+                    if c["status"] in ("done", "archived"):
+                        completion_queue.append(c)
+                else:
+                    detail = ""
+                    if isinstance(result, dict):
+                        detail = result.get("error") or result.get("message") or ""
+                    err = McpError(
+                        f"create_tasks item failed: {detail or 'missing id'}",
+                        code="create",
+                    )
+                    self._mark_pending(state, c["entry"], err)
+                    c["failed"] = True
+                    self._bootstrap_failed_keys.add(c["key"])
+            self._save(state)
+            if completion_queue:
+                if not self._bootstrap_complete(state, board, completion_queue):
+                    return False
+                completion_queue = [
+                    c
+                    for c in completion_queue
+                    if not c["entry"].get("completed") and not c["entry"].get("gone")
+                ]
+        if completion_queue:
+            if not self._bootstrap_complete(state, board, completion_queue):
+                return False
+
+        for card in cards:
+            task_id = str(card["id"])
+            key = f"{board}:{task_id}"
+            entry = tasks.get(key)
+            if not isinstance(entry, dict) or not entry.get("ot_id"):
+                title = (
+                    excerpt(card.get("title") or "(untitled)", 500, token)
+                    or "(untitled)"
+                )
+                if self._adopt_match(adopt_index, task_id, title):
+                    continue
+                return False
+            status = str(card.get("status") or "").strip()
+            if (
+                status in ("done", "archived")
+                and not entry.get("adopted")
+                and not entry.get("gone")
+                and not entry.get("rev_done")
+                and not entry.get("completed")
+            ):
+                return False
+        state.setdefault("meta", {})["bootstrap"] = {
+            "done": True,
+            "at": int(time.time()),
+            "cards": len(cards),
+        }
+        self._save(state)
+        return True
 
     # ---- reverse sync: OpenTodo-side done -> Hermes card complete ----------
     def _completed_ot_tasks(self, state: dict, project_id: str) -> dict:
@@ -2334,6 +3089,27 @@ class SyncEngine:
             self._save(state)
 
     # ---- reconcile pass ----------------------------------------------------
+    def _seed_legacy_snapshots(
+        self, state: dict, cards: list[dict], board: str
+    ) -> bool:
+        tasks = state.get("tasks")
+        if not isinstance(tasks, dict):
+            return False
+        changed = False
+        for card in cards:
+            entry = tasks.get(f"{board}:{card['id']}")
+            if not isinstance(entry, dict):
+                continue
+            if not entry.get("ot_id") or entry.get("gone") or entry.get("completed"):
+                continue
+            if isinstance(entry.get("hsnap"), dict):
+                continue
+            entry["hsnap"] = hermes_snapshot(card, self.token)
+            if not isinstance(entry.get("snap"), dict):
+                entry["snap"] = ot_snapshot(card, self.token, entry.get("assignee"))
+            changed = True
+        return changed
+
     def _prune_state(self, board: str, db_path: Path) -> int:
         try:
             cards = read_all_card_statuses(db_path)
@@ -2447,6 +3223,8 @@ class SyncEngine:
                 except Exception:
                     pass
         self.summary.pop("pruned", None)
+        self._section_missing_seen.clear()
+        self._bootstrap_failed_keys.clear()
         state = self.state_store.load_locked()
         if state is None:
             self.summary["skipped"] += 1
@@ -2459,6 +3237,8 @@ class SyncEngine:
             and float(pacer.get("cooldown_until") or 0) > time.time()
         ):
             return self.summary
+        if self._migrate_v040_sections(state):
+            self._save(state)
         db_path = self.db_path or board_db_path(board, self.cfg)
         self.db_path = db_path
         if not db_path.exists():
@@ -2477,12 +3257,37 @@ class SyncEngine:
             self._log(f"board={board} project resolution failed: {msg}")
             return self.summary
         state.setdefault("meta", {}).setdefault("warned", {}).pop("missing_token", None)
-        cards = read_cards(db_path, task_id)
+        stopped = False
+        if not scoped and not self._bootstrap_done(state):
+            try:
+                self._bootstrap(state, project, board, db_path)
+            except _StopTick:
+                stopped = True
+            except McpError as exc:
+                if exc.auth:
+                    self._warn_auth(state, exc)
+                else:
+                    msg = excerpt(f"bootstrap: {exc}", 160, self.token)
+                    self.summary["errors"].append(msg)
+                    self._log(f"board={board} bootstrap failed: {msg}")
+                stopped = True
+            except Exception as exc:  # noqa: BLE001
+                msg = excerpt(
+                    f"bootstrap: {type(exc).__name__}: {exc}", 160, self.token
+                )
+                self.summary["errors"].append(msg)
+                self._log(f"board={board} bootstrap failed: {msg}")
+                stopped = True
+        cards = [] if stopped else read_cards(db_path, task_id)
+        if cards and self._seed_legacy_snapshots(state, cards, board):
+            self._save(state)
         max_cards = max(1, int(self.cfg.get("max_tasks_per_tick") or 25))
         now = time.time()
         pending_cards = []
         for card in cards:
             key = f"{board}:{card['id']}"
+            if key in self._bootstrap_failed_keys:
+                continue
             entry = state.get("tasks", {}).get(key)
             if isinstance(entry, dict):
                 try:
@@ -2490,8 +3295,20 @@ class SyncEngine:
                         continue
                 except (TypeError, ValueError):
                     pass
-            column = STATUS_TO_COLUMN.get(str(card.get("status") or ""), "todo")
-            if self._card_needs_sync(entry, card, column):
+            section_key = STATUS_TO_SECTION_KEY.get(
+                str(card.get("status") or ""), "todo"
+            )
+            needs = self._card_needs_sync(entry, card, section_key)
+            if (
+                not needs
+                and isinstance(entry, dict)
+                and entry.get("ot_id")
+                and not entry.get("gone")
+                and not entry.get("completed")
+                and entry.get("section") not in (project.get("sections") or {})
+            ):
+                needs = True
+            if needs:
                 pending_cards.append(card)
             else:
                 self.summary["skipped"] += 1
@@ -2531,7 +3348,6 @@ class SyncEngine:
                 self.summary["errors"].append(msg)
                 self._log(f"board={board} adoption failed: {msg}")
                 return self.summary
-        stopped = False
         if pending_cards:
             try:
                 self._sync_cards(state, project, adopt_index, pending_cards, board)
@@ -2548,7 +3364,13 @@ class SyncEngine:
             if reverse is None
             else bool(reverse)
         )
-        if not scoped and not stopped and reverse_enabled and self._budget_left() > 0.3:
+        if (
+            not scoped
+            and not stopped
+            and reverse_enabled
+            and self._bootstrap_done(state)
+            and self._budget_left() > 0.3
+        ):
             try:
                 self.reverse_pass(state, project, board, enabled=reverse_enabled)
             except _StopTick:
@@ -2586,6 +3408,7 @@ class SyncEngine:
             self.summary[k]
             for k in (
                 "created",
+                "updated",
                 "moved",
                 "commented",
                 "completed",
@@ -2601,8 +3424,14 @@ class SyncEngine:
                 if self.summary.get("pruned")
                 else ""
             )
+            updated_note = (
+                f" updated={self.summary['updated']}"
+                if self.summary.get("updated")
+                else ""
+            )
             self._log(
-                f"board={board} created={self.summary['created']} moved={self.summary['moved']} "
+                f"board={board} created={self.summary['created']}{updated_note} "
+                f"moved={self.summary['moved']} "
                 f"commented={self.summary['commented']} completed={self.summary['completed']} "
                 f"reverse_completed={self.summary['reverse_completed']} "
                 f"reverse_pending={self.summary['reverse_pending']} "
