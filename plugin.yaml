@@ -1,0 +1,110 @@
+name: opentodo-kanban-sync
+label: OpenTodo Kanban Mirror
+kind: standalone
+version: 0.1.0
+description: >
+  Mirrors every Hermes kanban card into OpenTodo's Agents workspace board
+  (project Kanban): creates an OpenTodo task per card assigned to the agent
+  account of the card's assignee, moves it between To do / In progress / Done
+  as the Hermes status changes, and mirrors Hermes card comments, block
+  reasons and completion summaries as OpenTodo comments. Hermes kanban stays
+  the source of truth; the plugin only reads the board DB and never mutates
+  Hermes state.
+author: MohamedElsiddig
+requires_hermes: ">=0.23.0"
+provides_hooks:
+  - on_kanban_dispatch_tick
+  - kanban_task_claimed
+  - kanban_task_completed
+  - kanban_task_blocked
+  - on_kanban_task_updated
+config_schema:
+  enabled:
+    type: bool
+    default: true
+    label: Enabled
+    description: Turn the mirror on or off without disabling the plugin.
+  mcp_url:
+    type: str
+    default: "https://todo.internal/mcp"
+    label: OpenTodo MCP URL
+    description: JSON-RPC endpoint of the OpenTodo MCP server.
+  token_env:
+    type: str
+    default: "MCP_OPENTODO_API_KEY"
+    label: Token env var
+    description: Name of the env var (in ~/.hermes/.env or the process env) holding the OpenTodo MCP token. Never put the token itself in config.
+  workspace:
+    type: str
+    default: "Agents"
+    label: Workspace
+    description: OpenTodo workspace holding the mirror board.
+  project_name:
+    type: str
+    default: "Kanban"
+    label: Project name
+    description: OpenTodo project (inside the workspace) that mirrors the Hermes board.
+  project_id:
+    type: str
+    default: ""
+    label: Project id override
+    description: Optional fixed project id; empty = resolve the project by workspace + name at runtime.
+  section_todo:
+    type: str
+    default: "To do"
+    label: To do section name
+    description: Section name for triage/todo/ready/scheduled cards.
+  section_in_progress:
+    type: str
+    default: "In progress"
+    label: In progress section name
+    description: Section name for running/review/blocked cards.
+  section_done:
+    type: str
+    default: "Done"
+    label: Done section name
+    description: Section name for completed cards.
+  assignee_map:
+    type: dict
+    default: {}
+    label: Profile to OpenTodo assignee map
+    description: 'Hermes kanban assignee profile name → OpenTodo project member name, e.g. {"default": "Jarvis", "alfred": "Alfred"}.'
+  board:
+    type: str
+    default: "default"
+    label: Hermes board
+    description: Hermes kanban board slug to mirror.
+  state_file:
+    type: str
+    default: ""
+    label: State file
+    description: Empty = ~/.hermes/plugin-data/opentodo-kanban-sync/state.json
+  log_file:
+    type: str
+    default: ""
+    label: Log file
+    description: Empty = ~/.hermes/plugin-data/opentodo-kanban-sync/sync.log
+  budget_seconds:
+    type: number
+    default: 8.0
+    label: Tick budget (seconds)
+    description: Hard time budget for one sync pass started from a kanban hook; unfinished work stays pending for the next tick.
+  request_timeout:
+    type: number
+    default: 4.0
+    label: HTTP timeout (seconds)
+    description: Per-request MCP timeout.
+  max_tasks_per_tick:
+    type: int
+    default: 25
+    label: Max tasks per pass
+    description: Upper bound on cards processed in one sync pass (oldest sync first).
+  complete_on_done:
+    type: bool
+    default: false
+    label: Complete OpenTodo task on done
+    description: >-
+      When true, a done card also calls complete_tasks on its OpenTodo task.
+      Default false: completed OpenTodo tasks drop out of the open board listing
+      (verified live), so the mirror moves the task to Done and comments the
+      result instead.

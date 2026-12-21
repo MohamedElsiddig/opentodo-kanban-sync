@@ -1,0 +1,25 @@
+{
+  "enabled": true,
+  "mcp_url": "https://todo.internal/mcp",
+  "token_env": "MCP_OPENTODO_API_KEY",
+  "workspace": "Agents",
+  "project_name": "Kanban",
+  "project_id": "",
+  "section_todo": "To do",
+  "section_in_progress": "In progress",
+  "section_done": "Done",
+  "assignee_map": {
+    "default": "Jarvis",
+    "alfred": "Alfred",
+    "scout": "Scout",
+    "scribe": "Scribe",
+    "tutor": "Tutor"
+  },
+  "board": "default",
+  "state_file": "",
+  "log_file": "",
+  "budget_seconds": 8.0,
+  "request_timeout": 4.0,
+  "max_tasks_per_tick": 25,
+  "complete_on_done": false
+}
