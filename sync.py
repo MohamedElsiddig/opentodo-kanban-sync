@@ -1465,6 +1465,12 @@ class SyncEngine:
         cached = meta.get("server_tools")
         ttl = self._cfg_float("project_cache_ttl_seconds", 900)
         if isinstance(cached, dict):
+            if cached.get("error"):
+                # Failed lookups are cached briefly so a transient tools/list
+                # failure does not retry create_project/create_sections for the
+                # full 15-minute TTL, yet a second tick inside the TTL won't
+                # call tools/list again.
+                ttl = min(ttl, 120.0)
             try:
                 age = time.time() - float(cached.get("at") or 0)
             except (TypeError, ValueError):
@@ -1475,7 +1481,8 @@ class SyncEngine:
         tools: Optional[list] = None
         if callable(lister):
             try:
-                tools = lister() or []
+                listed = lister()
+                tools = listed if isinstance(listed, list) else None
             except McpError as exc:
                 if exc.auth:
                     raise
@@ -1487,12 +1494,17 @@ class SyncEngine:
             except Exception:
                 tools = None
         if tools is None:
-            # Do not cache a failed lookup as "server lacks the tools".
-            return {
+            # Record a failed lookup as temporarily unavailable, with a short TTL
+            # so it is not retried for the full project cache duration.
+            info = {
                 "create_project": False,
                 "create_sections": False,
                 "at": int(time.time()),
+                "error": True,
             }
+            meta["server_tools"] = info
+            self._save(state)
+            return info
         names = {
             str(tool.get("name") or "") for tool in tools if isinstance(tool, dict)
         }
@@ -2921,7 +2933,10 @@ class SyncEngine:
 
     @staticmethod
     def _ot_task_assignee(task: dict) -> Optional[str]:
-        raw = task.get("assignee")
+        text = task.get("untrusted_text")
+        raw = text.get("assignee") if isinstance(text, dict) else None
+        if raw is None or not str(raw).strip():
+            raw = task.get("assignee")
         if raw is None:
             return None
         name = str(raw).strip()
@@ -3469,6 +3484,9 @@ class SyncEngine:
     ) -> None:
         token = self.token
         comments = task_full.get("comments")
+        if not isinstance(comments, list):
+            nested = task_full.get("task")
+            comments = nested.get("comments") if isinstance(nested, dict) else None
         if not isinstance(comments, list) or not comments:
             return
         seen_list = entry.get("ot_seen_comments")
@@ -3902,7 +3920,7 @@ class SyncEngine:
                 kb,
                 kbc,
             )
-            self._ot_comments(state, key, entry, task_id, task_full, kb, kbc)
+            self._ot_comments(state, key, entry, task_id, res, kb, kbc)
         meta_obj = state.get("meta")
         if truncated:
             if last_processed_ot_id is not None:

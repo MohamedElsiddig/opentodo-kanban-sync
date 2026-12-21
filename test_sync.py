@@ -73,6 +73,7 @@ class FakeMcp:
         self.fail_update_ids: set[str] = set()
         self.fail_create_sections: Exception | bool | None = None
         self.fail_create_project: Exception | bool | None = None
+        self.live_shapes = False
         self._seq = 0
 
     def delete_task(self, ot_id: str) -> None:
@@ -166,6 +167,22 @@ class FakeMcp:
             out = []
             for tid, t in self.tasks.items():
                 if t.get("completed") and not arguments.get("include_completed"):
+                    continue
+                if self.live_shapes:
+                    out.append(
+                        {
+                            "id": tid,
+                            "section_id": t["section_id"],
+                            "untrusted_text": {
+                                "title": t["title"],
+                                "assignee": t.get("assignee"),
+                            },
+                            "completed": bool(t.get("completed")),
+                            "completed_at": t.get("completed_at"),
+                            "priority": t.get("priority", 4),
+                            "assignee_id": "assignee-uuid",
+                        }
+                    )
                     continue
                 out.append(
                     {
@@ -308,6 +325,23 @@ class FakeMcp:
                         "created_at": comment.get("created_at"),
                     }
                 )
+            if self.live_shapes:
+                return {
+                    "task": {
+                        "id": tid,
+                        "section_id": task.get("section_id"),
+                        "untrusted_text": {
+                            "title": task["title"],
+                            "description": task.get("description", ""),
+                            "assignee": task.get("assignee"),
+                        },
+                        "completed": bool(task.get("completed")),
+                        "completed_at": task.get("completed_at"),
+                        "priority": task.get("priority", 4),
+                        "assignee_id": "assignee-uuid",
+                    },
+                    "comments": comments,
+                }
             return {
                 "task": {
                     "id": tid,
@@ -824,6 +858,7 @@ def seed_mapped_card(
     title: str = "Card title",
     body: str = "Card body",
     priority: int = 0,
+    live_shapes: bool = False,
 ):
     db = make_db(tmp_path)
     add_task(
@@ -836,6 +871,7 @@ def seed_mapped_card(
         priority=priority,
     )
     mcp = FakeMcp()
+    mcp.live_shapes = live_shapes
     api = install_kanban_api(monkeypatch, db)
     run_sync(tmp_path, mcp, db)
     ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
@@ -4701,7 +4737,7 @@ def test_missing_project_without_tools_warns_once_and_preserves_pending(tmp_path
     assert load_state(tmp_path)["tasks"]["default:t_abc"] == saved_entry
 
 
-def test_tools_list_error_not_cached_unavailable_and_warns_once(tmp_path):
+def test_tools_list_error_recorded_unavailable_and_warns_once(tmp_path):
     db = make_db(tmp_path)
     add_task(db, "t_abc", status="todo")
     mcp = FakeMcp()
@@ -4716,33 +4752,92 @@ def test_tools_list_error_not_cached_unavailable_and_warns_once(tmp_path):
     assert summary["errors"] == []
     assert mcp.tool_list_calls == 1
     state = load_state(tmp_path)
-    # failed tools/list must NOT be cached as "server lacks the tools"
-    assert "server_tools" not in (state.get("meta") or {})
+    tools = state["meta"]["server_tools"]
+    assert tools["create_project"] is False
+    assert tools["create_sections"] is False
+    assert isinstance(tools["at"], int)
+    assert tools["error"] is True
     assert state["meta"]["warned"].get("missing_sections")
-    assert mcp.tool_calls("create_project") == []
-    assert mcp.tool_calls("create_sections") == []
     assert "Review" not in state["project"]["sections"]
     assert "Todo" in state["project"]["sections"]
     log1 = (tmp_path / "sync.log").read_text("utf-8")
     assert log1.count("is missing sections") == 1
-
-    # failed lookup was not cached: next tick retries tools/list, succeeds,
-    # and caches the real result without warning again
     summary2 = run_sync(tmp_path, mcp, db)
     assert summary2["pending"] == 0
-    assert summary2["errors"] == []
-    assert mcp.tool_list_calls == 2
-    state2 = load_state(tmp_path)
-    tools = state2["meta"]["server_tools"]
-    assert tools["create_project"] is False
-    assert tools["create_sections"] is False
-    assert isinstance(tools["at"], int)
+    assert mcp.tool_list_calls == 1
     assert (tmp_path / "sync.log").read_text("utf-8").count("is missing sections") == 1
 
-    # successful result is now cached: third tick does not call tools/list
+
+def test_tools_list_error_cache_expires_after_short_ttl(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", status="todo")
+    mcp = FakeMcp()
+    mcp.section_ids = {
+        name: sid for name, sid in DEFAULT_SECTION_IDS.items() if name != "Review"
+    }
+    mcp.tool_names = []
+    mcp.fail_tools["tools/list"] = sync.McpError("HTTP 503", code=503)
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["created"] == 1
+    assert summary["errors"] == []
+    assert mcp.tool_list_calls == 1
+    state = load_state(tmp_path)
+    tools = state["meta"]["server_tools"]
+    assert tools["error"] is True
+    assert tools["create_project"] is False
+    assert tools["create_sections"] is False
+    log1 = (tmp_path / "sync.log").read_text("utf-8")
+    assert log1.count("is missing sections") == 1
+
+    # Immediate second tick stays within the short error TTL: no retry.
+    summary2 = run_sync(tmp_path, mcp, db)
+    assert summary2["errors"] == []
+    assert mcp.tool_list_calls == 1
+
+    # Fail hook was consumed (popped); age the cached error past 120s.
+    old_at = tools["at"]
+    state = load_state(tmp_path)
+    state["meta"]["server_tools"]["at"] = int(time.time()) - 121
+    (tmp_path / "state.json").write_text(json.dumps(state), "utf-8")
     summary3 = run_sync(tmp_path, mcp, db)
-    assert summary3["pending"] == 0
+    assert summary3["errors"] == []
     assert mcp.tool_list_calls == 2
+    tools2 = load_state(tmp_path)["meta"]["server_tools"]
+    assert tools2["create_project"] is False
+    assert tools2["create_sections"] is False
+    assert not tools2.get("error")
+    assert isinstance(tools2["at"], int)
+    assert tools2["at"] >= old_at
+    assert (tmp_path / "sync.log").read_text("utf-8").count("is missing sections") == 1
+
+
+def test_tools_list_error_ttl_capped_by_smaller_config(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", status="todo")
+    mcp = FakeMcp()
+    mcp.section_ids = {
+        name: sid for name, sid in DEFAULT_SECTION_IDS.items() if name != "Review"
+    }
+    mcp.tool_names = ["create_sections"]
+    mcp.fail_tools["tools/list"] = sync.McpError("HTTP 503", code=503)
+    cfg = {"project_cache_ttl_seconds": 20}
+    summary = run_sync(tmp_path, mcp, db, cfg_overrides=cfg)
+    assert summary["errors"] == []
+    assert mcp.tool_list_calls == 1
+    state = load_state(tmp_path)
+    assert state["meta"]["server_tools"]["error"] is True
+    old_at = state["meta"]["server_tools"]["at"]
+
+    state["meta"]["server_tools"]["at"] = int(time.time()) - 21
+    (tmp_path / "state.json").write_text(json.dumps(state), "utf-8")
+    summary2 = run_sync(tmp_path, mcp, db, cfg_overrides=cfg)
+    assert summary2["errors"] == []
+    assert mcp.tool_list_calls == 2
+    tools2 = load_state(tmp_path)["meta"]["server_tools"]
+    assert tools2["create_sections"] is True
+    assert tools2["create_project"] is False
+    assert not tools2.get("error")
+    assert tools2["at"] >= old_at
 
 
 def test_tools_list_budget_error_stops_tick_without_caching_unavailable(tmp_path):
@@ -7469,3 +7564,134 @@ def test_ot_create_retries_initial_status_for_real_api_shape(tmp_path, monkeypat
     assert entry["last_status"] == "ready"
     assert entry["section"] == "Ready"
     assert entry["seen"] == ["status:ready"]
+
+
+def test_ot_task_assignee_reads_untrusted_text_live_list_rows(tmp_path, monkeypatch):
+    assert (
+        sync.SyncEngine._ot_task_assignee(
+            {
+                "id": "ot-1",
+                "assignee_id": "assignee-uuid",
+                "untrusted_text": {"assignee": " Jarvis "},
+            }
+        )
+        == "Jarvis"
+    )
+    assert sync.SyncEngine._ot_task_assignee({"assignee": "Alfred"}) == "Alfred"
+    assert (
+        sync.SyncEngine._ot_task_assignee(
+            {"assignee": "Alfred", "untrusted_text": {"assignee": "  "}}
+        )
+        == "Alfred"
+    )
+    assert (
+        sync.SyncEngine._ot_task_assignee(
+            {"assignee": "Alfred", "untrusted_text": "not-a-dict"}
+        )
+        == "Alfred"
+    )
+    assert sync.SyncEngine._ot_task_assignee({"untrusted_text": {}}) is None
+    assert (
+        sync.SyncEngine._ot_task_assignee({"untrusted_text": {"assignee": None}})
+        is None
+    )
+
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch, live_shapes=True)
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["ot_updated"] == 0
+    assert api.tool_calls("reassign_task") == []
+    assert api.tool_calls("edit_task") == []
+    assert "assignee deferred" not in (tmp_path / "sync.log").read_text("utf-8")
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert "ot_pending" not in entry
+    assert entry["snap"]["assignee"] == "Alfred"
+    assert entry["hsnap"]["assignee"] == "alfred"
+
+
+def test_ot_create_from_live_list_row_with_untrusted_text_assignee(
+    tmp_path, monkeypatch
+):
+    db = make_db(tmp_path)
+    mcp = FakeMcp()
+    mcp.live_shapes = True
+    seed_ot_task(
+        mcp,
+        "ot-100",
+        "Live OT task",
+        description="Full OT description",
+        assignee="Jarvis",
+        priority=1,
+    )
+    api = install_kanban_api(monkeypatch, db)
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["ot_created"] == 1
+    assert summary["errors"] == []
+    calls = api.tool_calls("create_task")
+    assert len(calls) == 1
+    assert calls[0]["title"] == "Live OT task"
+    assert calls[0]["assignee"] == "default"
+    assert calls[0]["priority"] == sync.ot_priority_to_hermes(1)
+    entry = load_state(tmp_path)["tasks"]["default:hcard-1"]
+    assert entry["ot_id"] == "ot-100"
+    assert entry["snap"]["assignee"] == "Jarvis"
+    assert entry["hsnap"]["assignee"] == "default"
+
+
+def test_ot_create_from_live_list_row_alfred_assignee(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    mcp = FakeMcp()
+    mcp.live_shapes = True
+    seed_ot_task(mcp, "ot-alfred", "Alfred OT task", assignee="Alfred")
+    api = install_kanban_api(monkeypatch, db)
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["ot_created"] == 1
+    calls = api.tool_calls("create_task")
+    assert len(calls) == 1
+    assert calls[0]["assignee"] == "alfred"
+    entry = load_state(tmp_path)["tasks"]["default:hcard-1"]
+    assert entry["snap"]["assignee"] == "Alfred"
+    assert entry["hsnap"]["assignee"] == "alfred"
+
+
+def test_ot_comments_from_live_get_task_payload_once(tmp_path, monkeypatch):
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch, live_shapes=True)
+    cid = "7f1a0c1e-8a52-4d4a-9e7a-0d0e2a6f1b11"
+    mcp.seed_comment(ot_id, "Please check live", author="Jarvis", cid=cid)
+    mcp.seed_comment(
+        ot_id,
+        "Working: alfred",
+        author="Jarvis",
+        cid="3b2c5f7e-1a2b-4c3d-8e9f-0a1b2c3d4e5f",
+    )
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["ot_commented"] == 1
+    assert api.tool_calls("add_comment") == [
+        {
+            "task_id": "t_abc",
+            "author": "opentodo",
+            "body": "[OpenTodo] Jarvis: Please check live",
+        }
+    ]
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert cid in entry["ot_seen_comments"]
+    summary2 = run_sync(tmp_path, mcp, db)
+    assert summary2["ot_commented"] == 0
+    assert len(api.tool_calls("add_comment")) == 1
+
+
+def test_stale_ot_pending_assignee_cleared_without_reassign(tmp_path, monkeypatch):
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch, live_shapes=True)
+    state = load_state(tmp_path)
+    state["tasks"]["default:t_abc"]["ot_pending"] = {
+        "kind": "assignee",
+        "attempts": 1,
+        "next_retry_at": 0,
+        "last_error": "card is running",
+    }
+    (tmp_path / "state.json").write_text(json.dumps(state), "utf-8")
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["ot_updated"] == 0
+    assert api.tool_calls("reassign_task") == []
+    assert api.tool_calls("edit_task") == []
+    entry2 = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert "ot_pending" not in entry2
