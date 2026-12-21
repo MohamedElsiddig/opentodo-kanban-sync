@@ -4357,7 +4357,7 @@ def test_missing_project_without_tools_warns_once_and_preserves_pending(tmp_path
     assert load_state(tmp_path)["tasks"]["default:t_abc"] == saved_entry
 
 
-def test_tools_list_error_recorded_unavailable_and_warns_once(tmp_path):
+def test_tools_list_error_not_cached_unavailable_and_warns_once(tmp_path):
     db = make_db(tmp_path)
     add_task(db, "t_abc", status="todo")
     mcp = FakeMcp()
@@ -4372,19 +4372,65 @@ def test_tools_list_error_recorded_unavailable_and_warns_once(tmp_path):
     assert summary["errors"] == []
     assert mcp.tool_list_calls == 1
     state = load_state(tmp_path)
-    tools = state["meta"]["server_tools"]
-    assert tools["create_project"] is False
-    assert tools["create_sections"] is False
-    assert isinstance(tools["at"], int)
+    # failed tools/list must NOT be cached as "server lacks the tools"
+    assert "server_tools" not in (state.get("meta") or {})
     assert state["meta"]["warned"].get("missing_sections")
+    assert mcp.tool_calls("create_project") == []
+    assert mcp.tool_calls("create_sections") == []
     assert "Review" not in state["project"]["sections"]
     assert "Todo" in state["project"]["sections"]
     log1 = (tmp_path / "sync.log").read_text("utf-8")
     assert log1.count("is missing sections") == 1
+
+    # failed lookup was not cached: next tick retries tools/list, succeeds,
+    # and caches the real result without warning again
     summary2 = run_sync(tmp_path, mcp, db)
     assert summary2["pending"] == 0
-    assert mcp.tool_list_calls == 1
+    assert summary2["errors"] == []
+    assert mcp.tool_list_calls == 2
+    state2 = load_state(tmp_path)
+    tools = state2["meta"]["server_tools"]
+    assert tools["create_project"] is False
+    assert tools["create_sections"] is False
+    assert isinstance(tools["at"], int)
     assert (tmp_path / "sync.log").read_text("utf-8").count("is missing sections") == 1
+
+    # successful result is now cached: third tick does not call tools/list
+    summary3 = run_sync(tmp_path, mcp, db)
+    assert summary3["pending"] == 0
+    assert mcp.tool_list_calls == 2
+
+
+def test_tools_list_budget_error_stops_tick_without_caching_unavailable(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", status="todo")
+    mcp = FakeMcp()
+    mcp.section_ids = {
+        name: sid for name, sid in DEFAULT_SECTION_IDS.items() if name != "Review"
+    }
+    mcp.tool_names = ["create_sections"]
+    mcp.fail_tools["tools/list"] = sync.McpError(
+        "sync budget exhausted", code="budget", budget=True
+    )
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["created"] == 0
+    assert summary["pending"] == 0
+    assert summary["errors"] == []
+    assert mcp.tool_list_calls == 1
+    assert mcp.tool_calls("create_tasks") == []
+    assert mcp.tool_calls("create_sections") == []
+    state = load_state(tmp_path)
+    assert "server_tools" not in (state.get("meta") or {})
+    assert not state["meta"]["warned"].get("missing_sections")
+
+    # next tick succeeds and caches the successful lookup
+    summary2 = run_sync(tmp_path, mcp, db)
+    assert summary2["created"] == 1
+    assert summary2["errors"] == []
+    assert mcp.tool_list_calls == 2
+    tools = load_state(tmp_path)["meta"]["server_tools"]
+    assert tools["create_sections"] is True
+    assert tools["create_project"] is False
 
 
 def test_create_sections_failure_warns_and_continues(tmp_path):
@@ -5571,6 +5617,61 @@ def test_gone_entry_recreated_on_body_priority_assignee_edit(tmp_path, field, va
     assert summary2["gone"] == 0
     assert not entry2.get("gone")
     assert entry2["ot_id"] != ot_id
+    new_task = mcp.tasks[entry2["ot_id"]]
+    if field == "body":
+        assert value in new_task["description"]
+    elif field == "priority":
+        assert new_task["priority"] == sync.hermes_priority_to_ot(value)
+    else:
+        assert new_task["assignee"] == "Scout"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("body", "Changed body after legacy gone"),
+        ("priority", 3),
+        ("assignee", "scout"),
+    ],
+)
+def test_legacy_gone_entry_without_hsnap_seeds_then_edit_recreates(
+    tmp_path, field, value
+):
+    db, mcp, ot_id = seed_synced_card(tmp_path)
+    mcp.delete_task(ot_id)
+    state = load_state(tmp_path)
+    entry = state["tasks"]["default:t_abc"]
+    # pre-0.4.0 gone entry: mapped ot_id, marked gone, no snapshots recorded
+    entry.pop("snap", None)
+    entry.pop("hsnap", None)
+    entry["gone"] = True
+    entry["gone_at"] = int(time.time())
+    entry["gone_status"] = "todo"
+    entry["gone_title"] = "Card"
+    entry["pending"] = False
+    (tmp_path / "state.json").write_text(json.dumps(state), "utf-8")
+
+    # seeding snapshots for a gone entry must not update or recreate anything
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["created"] == 0
+    assert summary["updated"] == 0
+    assert summary["gone"] == 0
+    assert mcp.tool_calls("update_tasks") == []
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    card = [c for c in sync.read_cards(db) if c["id"] == "t_abc"][0]
+    assert entry["hsnap"] == sync.hermes_snapshot(card, TOKEN)
+    assert entry["snap"] == sync.ot_snapshot(card, TOKEN, "Alfred")
+    assert entry["gone"] is True
+    assert entry["ot_id"] == ot_id
+
+    # a later content edit is detected via the seeded hsnap and recreates
+    set_task_fields(db, "t_abc", **{field: value})
+    summary2 = run_sync(tmp_path, mcp, db)
+    entry2 = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert summary2["created"] == 1
+    assert summary2["gone"] == 0
+    assert not entry2.get("gone")
+    assert entry2["ot_id"] and entry2["ot_id"] != ot_id
     new_task = mcp.tasks[entry2["ot_id"]]
     if field == "body":
         assert value in new_task["description"]

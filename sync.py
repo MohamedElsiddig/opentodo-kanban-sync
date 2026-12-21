@@ -3100,11 +3100,14 @@ class SyncEngine:
             entry = tasks.get(f"{board}:{card['id']}")
             if not isinstance(entry, dict):
                 continue
-            if not entry.get("ot_id") or entry.get("gone") or entry.get("completed"):
+            if isinstance(entry.get("hsnap"), dict) and isinstance(
+                entry.get("snap"), dict
+            ):
                 continue
-            if isinstance(entry.get("hsnap"), dict):
+            if not entry.get("ot_id") or entry.get("completed"):
                 continue
-            entry["hsnap"] = hermes_snapshot(card, self.token)
+            if not isinstance(entry.get("hsnap"), dict):
+                entry["hsnap"] = hermes_snapshot(card, self.token)
             if not isinstance(entry.get("snap"), dict):
                 entry["snap"] = ot_snapshot(card, self.token, entry.get("assignee"))
             changed = True
