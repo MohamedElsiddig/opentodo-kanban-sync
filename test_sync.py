@@ -32,7 +32,21 @@ class FakeMcp:
         self.request_ids: dict[str, str] = {}
         self.fail_next: Exception | None = None
         self.fail_tools: dict[str, Exception] = {}
+        self.absent: set[str] = set()
         self._seq = 0
+
+    def delete_task(self, ot_id: str) -> None:
+        """Simulate the mirrored OpenTodo task being trashed/deleted."""
+        self.tasks.pop(ot_id, None)
+        self.absent.add(ot_id)
+
+    def _require_present(self, ids: list[str]) -> None:
+        for tid in ids:
+            if tid in self.absent:
+                raise sync.McpError(
+                    "no such task (unknown, deleted, or not visible to you); nothing was changed",
+                    code="not_found", payload={"error": "not_found", "ids": [tid]},
+                )
 
     def tool_calls(self, name: str) -> list[dict]:
         return [args for n, args in self.calls if n == name]
@@ -87,16 +101,19 @@ class FakeMcp:
                 out.append({"id": tid, "status": "created"})
             return {"changed": len(out), "results": out}
         if name == "move_tasks":
+            self._require_present(arguments["ids"])
             for tid in arguments["ids"]:
                 self.tasks[tid]["section_id"] = arguments.get("section_id")
                 self.tasks[tid]["project_id"] = arguments.get("project_id")
             return {"changed": len(arguments["ids"]), "results": [{"id": i, "status": "moved"} for i in arguments["ids"]]}
         if name == "complete_tasks":
+            self._require_present(arguments["ids"])
             for tid in arguments["ids"]:
                 self.tasks[tid]["completed"] = True
                 self.tasks[tid]["completed_at"] = "2026-12-21T12:00:00Z"
             return {"changed": len(arguments["ids"]), "results": [{"id": i, "status": "completed"} for i in arguments["ids"]]}
         if name == "add_comment":
+            self._require_present([arguments["task_id"]])
             cid = arguments.get("id") or f"c-{self._seq}-{len(self.comments)}"
             if cid in self.comments:
                 raise sync.McpError("the id you chose is already used; nothing was created",
@@ -664,4 +681,138 @@ def test_reverse_state_persists_across_engines(tmp_path):
     fresh = FakeCompleter(db)
     run_sync(tmp_path, mcp, db, complete_card=fresh)
     assert fresh.calls == []
+
+
+# --------------------------------------------------------------------------
+# deleted OpenTodo task: mark gone once, stop retrying, never recreate blindly
+
+
+def test_absent_error_classification():
+    absent = [
+        sync.McpError("no such task (unknown, deleted, or not visible to you); nothing was changed",
+                      code="not_found", payload={"error": "not_found"}),
+        sync.McpError("HTTP 404", code=404),
+        sync.McpError("task not found", code="rpc"),
+    ]
+    for exc in absent:
+        assert sync.is_absent_error(exc) is True, exc
+    transient = [
+        sync.McpError("HTTP 503", code=503),
+        sync.McpError("HTTP 429", code=429),
+        sync.McpError("rate limit exceeded", code="rpc"),
+        sync.McpError("transport error: timed out", code="transport"),
+        sync.McpError("sync budget exhausted", code="budget", budget=True),
+        sync.McpError("HTTP 401", code=401, auth=True),
+        TimeoutError("timed out"),
+    ]
+    for exc in transient:
+        assert sync.is_absent_error(exc) is False, exc
+
+
+def test_deleted_ot_task_marked_gone_once(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", status="running")
+    mcp = FakeMcp()
+    completer = FakeCompleter(db)
+    run_sync(tmp_path, mcp, db, cfg_overrides={"complete_on_done": True}, complete_card=completer)
+    ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
+    # Mohamed trashes the mirrored OpenTodo task, then the Hermes card completes
+    mcp.delete_task(ot_id)
+    set_status(db, "t_abc", "done", result="finished")
+    summary = run_sync(tmp_path, mcp, db, cfg_overrides={"complete_on_done": True}, complete_card=completer)
+    assert summary["pending"] == 0
+    assert summary["errors"] == []
+    assert summary["gone"] == 1
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["gone"] is True
+    assert entry["pending"] is False
+    assert entry["completed"] is True
+    assert entry["gone_status"] == "done"
+    assert "last_error" not in entry
+    # gone was logged once
+    log = (tmp_path / "sync.log").read_text("utf-8")
+    assert log.count(f"ot task {ot_id} is gone in OpenTodo") == 1
+
+    # further ticks: no more calls against the dead ot_id, no pending, no recreate
+    calls_before = len(mcp.calls)
+    creates_before = len(mcp.tool_calls("create_tasks"))
+    for _ in range(3):
+        summary = run_sync(tmp_path, mcp, db, cfg_overrides={"complete_on_done": True}, complete_card=completer)
+        assert summary["pending"] == 0
+        assert summary["errors"] == []
+        assert summary["gone"] == 0
+    assert len(mcp.calls) == calls_before
+    assert len(mcp.tool_calls("create_tasks")) == creates_before
+    assert (tmp_path / "sync.log").read_text("utf-8").count(f"ot task {ot_id} is gone") == 1
+    assert completer.calls == []
+
+
+def test_transient_error_keeps_pending_and_retries(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", status="todo")
+    mcp = FakeMcp()
+    run_sync(tmp_path, mcp, db)
+    ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
+    set_status(db, "t_abc", "running")
+    # transient failure on the move: must stay pending, NOT be marked gone
+    mcp.fail_tools["move_tasks"] = sync.McpError("HTTP 503", code=503)
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["pending"] == 1
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["pending"] is True
+    assert not entry.get("gone")
+    # rate-limit answer likewise keeps pending
+    mcp.fail_tools["move_tasks"] = sync.McpError("rate limit exceeded", code="rpc")
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["pending"] == 1
+    assert not load_state(tmp_path)["tasks"]["default:t_abc"].get("gone")
+    # next tick succeeds: forward sync still works
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["pending"] == 0
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["pending"] is False
+    assert not entry.get("gone")
+    assert mcp.section_name(ot_id) == "In progress"
+
+
+def test_gone_entry_not_recreated_until_hermes_card_changes(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", status="todo", title="Card that lost its mirror")
+    mcp = FakeMcp()
+    run_sync(tmp_path, mcp, db)
+    old_ot = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
+    mcp.delete_task(old_ot)
+    # the card moves on: the dead ot_id answers not_found -> marked gone
+    set_status(db, "t_abc", "running")
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["pending"] == 0
+    assert summary["gone"] == 1
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["gone"] is True
+    assert entry["pending"] is False
+    assert entry["gone_status"] == "running"
+
+    # unchanged card: never recreated, never retried
+    creates_before = len(mcp.tool_calls("create_tasks"))
+    calls_before = len(mcp.calls)
+    for _ in range(2):
+        summary = run_sync(tmp_path, mcp, db)
+        assert summary["pending"] == 0
+        assert summary["created"] == 0
+    assert len(mcp.tool_calls("create_tasks")) == creates_before
+    assert len(mcp.calls) == calls_before
+
+    # the Hermes card itself changes (new comment) -> mirror is rebuilt fresh
+    add_comment(db, "t_abc", "alfred", "Still working on it")
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["created"] == 1
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    new_ot = entry["ot_id"]
+    assert new_ot and new_ot != old_ot
+    assert not entry.get("gone")
+    assert entry["pending"] is False
+    assert entry["recreated"] == 1
+    assert mcp.tool_calls("create_tasks")[-1]["client_request_id"] == "hermes-kanban-default-t_abc-r1"
+    assert mcp.section_name(new_ot) == "In progress"
+    assert "**alfred**: Still working on it" in mcp.comments_for(new_ot)
 

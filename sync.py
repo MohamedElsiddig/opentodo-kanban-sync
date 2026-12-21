@@ -256,7 +256,7 @@ class McpClient:
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
             "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
-            "User-Agent": "hermes-opentodo-kanban-sync/0.2",
+            "User-Agent": "hermes-opentodo-kanban-sync/0.2.1",
         }
         req = urllib.request.Request(
             self.url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST",
@@ -280,7 +280,7 @@ class McpClient:
         self._rpc("initialize", {
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": {"name": PLUGIN_NAME, "version": "0.2.0"},
+            "clientInfo": {"name": PLUGIN_NAME, "version": "0.2.1"},
         })
         self._initialized = True
 
@@ -304,6 +304,45 @@ class McpClient:
             raise McpError(str(message), code=structured.get("error"), payload=structured,
                            auth="unauthorized" in str(message).lower() or structured.get("error") in ("unauthorized", "auth"))
         return structured
+
+
+# --------------------------------------------------------------------------
+# "the OpenTodo task is gone" detection
+# --------------------------------------------------------------------------
+# Errors that mean the mapped OpenTodo task no longer exists for us (deleted,
+# trashed, or not visible to this token). These are PERMANENT: retrying the same
+# ot_id can never succeed. Transient failures (HTTP 5xx, 429 rate limit,
+# transport/timeout, budget, auth) must keep the entry pending and retry.
+ABSENT_ERROR_CODES = {"not_found", "no_such_task", "task_not_found", "gone", "deleted"}
+_ABSENT_MESSAGE_RE = re.compile(
+    r"(?i)(no such task|task not found|not found|does not exist|no longer exists|"
+    r"has been deleted|unknown, deleted)"
+)
+_TRANSIENT_MESSAGE_RE = re.compile(
+    r"(?i)(rate.?limit|too many requests|timeout|timed out|\b429\b|\b50[0234]\b|"
+    r"transport error|temporar|unavailable)"
+)
+
+
+def is_absent_error(exc: Exception) -> bool:
+    """True only when ``exc`` clearly means the OpenTodo task itself is absent."""
+    if not isinstance(exc, McpError):
+        return False
+    if exc.auth or exc.budget:
+        return False
+    code = exc.code
+    payload = exc.payload if isinstance(exc.payload, dict) else {}
+    pcode = str(payload.get("error") or "").strip().lower()
+    if code == 404 or code == 410 or str(code or "").strip().lower() in ABSENT_ERROR_CODES:
+        return True
+    if pcode in ABSENT_ERROR_CODES:
+        return True
+    if isinstance(code, int) and code >= 500:
+        return False
+    text = str(exc)
+    if _TRANSIENT_MESSAGE_RE.search(text):
+        return False
+    return bool(_ABSENT_MESSAGE_RE.search(text))
 
 
 def _parse_rpc_body(raw: str) -> Any:
@@ -518,7 +557,7 @@ class SyncEngine:
         # Default goes through the supported Hermes kanban API; tests inject a stub.
         self.complete_card = complete_card if complete_card is not None else self._complete_hermes_card
         self.summary: dict = {"created": 0, "moved": 0, "commented": 0, "completed": 0,
-                              "pending": 0, "skipped": 0, "errors": [],
+                              "pending": 0, "skipped": 0, "errors": [], "gone": 0,
                               "reverse_completed": 0, "reverse_pending": 0, "reverse_noop": 0}
         self._warned_logged: set = set()
 
@@ -610,9 +649,32 @@ class SyncEngine:
         return {title: ids[0] for title, ids in by_title.items() if len(ids) == 1}
 
     # ---- single card -------------------------------------------------------
+    def _card_changed_since_gone(self, entry: dict, card: dict) -> bool:
+        """Has the Hermes card changed since its mirrored OpenTodo task vanished?
+
+        A deleted OpenTodo task is NOT recreated on its own: the card is skipped
+        for as long as it is unchanged. Only a real Hermes-side change (status
+        transition, title edit, or a new Hermes comment) justifies rebuilding the
+        mirror as a fresh OpenTodo task.
+        """
+        if str(card.get("status") or "") != str(entry.get("gone_status") or ""):
+            return True
+        if str(card.get("title") or "") != str(entry.get("gone_title") or ""):
+            return True
+        try:
+            if read_comments(self.db_path, card["id"], int(entry.get("last_comment_id") or 0)):
+                return True
+        except Exception:
+            pass
+        return False
+
     def _card_needs_sync(self, entry: Optional[dict], card: dict, column: str) -> bool:
         if entry is None or not entry.get("ot_id"):
             return True
+        if entry.get("gone"):
+            # Mirrored OpenTodo task was deleted/trashed: stop retrying it and
+            # only rebuild the mirror if the Hermes card itself changed.
+            return self._card_changed_since_gone(entry, card)
         if entry.get("pending"):
             return True
         if entry.get("last_status") != card.get("status"):
@@ -656,6 +718,24 @@ class SyncEngine:
         ot_assignee = self._assignee_for(profile)
         title = excerpt(card.get("title") or "(untitled)", 500, token) or "(untitled)"
 
+        # A mapped OpenTodo task that was deleted/trashed stays gone: the card is
+        # skipped while unchanged. When the Hermes card itself changed, drop the
+        # dead mapping (fresh markers + a new client_request_id) and rebuild the
+        # mirror below as a brand-new OpenTodo task.
+        if entry.get("gone"):
+            if not self._card_changed_since_gone(entry, card):
+                self.summary["skipped"] += 1
+                return
+            entry["ot_id"] = None
+            entry["section"] = None
+            entry["last_status"] = None
+            entry["seen"] = []
+            entry["last_comment_id"] = 0
+            entry["recreated"] = int(entry.get("recreated") or 0) + 1
+            for flag in ("completed", "gone", "gone_at", "gone_status", "gone_title"):
+                entry.pop(flag, None)
+            self._save(state)
+
         try:
             # 1) create (idempotent: deterministic client_request_id + state + adoption)
             if not entry.get("ot_id"):
@@ -673,7 +753,10 @@ class SyncEngine:
                     }
                     if ot_assignee:
                         item["assignee"] = ot_assignee
-                    request_id = f"hermes-kanban-{board}-{task_id}"[:100]
+                    request_id = f"hermes-kanban-{board}-{task_id}"
+                    if entry.get("recreated"):
+                        request_id = f"{request_id}-r{int(entry['recreated'])}"
+                    request_id = request_id[:100]
                     res = self.client.call_tool(
                         "create_tasks", {"client_request_id": request_id, "items": [item]},
                     )
@@ -772,11 +855,45 @@ class SyncEngine:
         except McpError as exc:
             if exc.auth:
                 raise
+            if entry.get("ot_id") and is_absent_error(exc):
+                # The mapped OpenTodo task is gone for good (deleted/trashed):
+                # mark it gone, clear pending, never retry that ot_id again.
+                self._mark_gone(state, entry, card, exc)
+                if exc.budget:
+                    raise
+                return
             self._mark_pending(state, entry, exc)
             if exc.budget:
                 raise
         except Exception as exc:  # noqa: BLE001 - never escape
             self._mark_pending(state, entry, exc)
+
+    def _mark_gone(self, state: dict, entry: dict, card: dict, exc: Exception) -> None:
+        """Permanently retire a state entry whose OpenTodo task no longer exists.
+
+        Why: a mapped ``ot_id`` that was deleted/trashed in OpenTodo can never
+        accept another move/comment/complete, so retrying it looped forever
+        (``pending=2 errors=['no such task ...']`` on every gateway tick).
+        Marking ``gone`` clears ``pending`` and stops the retry. The mirror is
+        not recreated merely because the OpenTodo task disappeared — only a
+        Hermes-side change (status, title, new comment) rebuilds it, see
+        ``sync_card``/``_card_changed_since_gone``. A card already ``done`` also
+        gets ``completed: true`` so nothing tries to complete the dead task.
+        """
+        entry["gone"] = True
+        entry["gone_at"] = int(time.time())
+        entry["gone_status"] = str(card.get("status") or "")
+        entry["gone_title"] = str(card.get("title") or "")
+        entry["pending"] = False
+        entry.pop("last_error", None)
+        if str(card.get("status") or "") == "done":
+            entry["completed"] = True
+        self.summary["gone"] = self.summary.get("gone", 0) + 1
+        self._save(state)
+        self._log(
+            f"ot task {entry.get('ot_id')} is gone in OpenTodo ({excerpt(exc, 120, self.token)}); "
+            f"marked gone, no longer retrying"
+        )
 
     def _mark_pending(self, state: dict, entry: dict, exc: Exception) -> None:
         entry["pending"] = True
@@ -884,8 +1001,8 @@ class SyncEngine:
                 continue
             if not str(key).startswith(prefix):
                 continue
-            if entry.get("rev_done"):
-                continue
+            if entry.get("rev_done") or entry.get("gone"):
+                continue  # already closed, or its OpenTodo task was deleted
             task_id = str(key)[len(prefix):]
             card = cards_by_id.get(task_id)
             if card is None:
@@ -1067,12 +1184,13 @@ class SyncEngine:
             state.setdefault("meta", {})["last_run"] = int(time.time())
             self._save(state)
             if any(self.summary[k] for k in ("created", "moved", "commented", "completed", "pending",
-                                             "reverse_completed", "reverse_pending")):
+                                             "gone", "reverse_completed", "reverse_pending")):
                 self._log(
                     f"board={board} created={self.summary['created']} moved={self.summary['moved']} "
                     f"commented={self.summary['commented']} completed={self.summary['completed']} "
                     f"reverse_completed={self.summary['reverse_completed']} "
                     f"reverse_pending={self.summary['reverse_pending']} "
+                    f"gone={self.summary['gone']} "
                     f"pending={self.summary['pending']} errors={self.summary['errors']}"
                 )
             return self.summary

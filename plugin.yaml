@@ -1,7 +1,7 @@
 name: opentodo-kanban-sync
 label: OpenTodo Kanban Mirror
 kind: standalone
-version: 0.2.0
+version: 0.2.1
 description: >
   Mirrors every Hermes kanban card into OpenTodo's Agents workspace board
   (project Kanban): creates an OpenTodo task per card assigned to the agent

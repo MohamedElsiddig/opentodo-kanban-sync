@@ -31,9 +31,10 @@ OpenTodo task ticked done  --(reverse sync)-->  Hermes card completed
    budget (`budget_seconds`, default 8 s) and swallows all errors.
 2. **State** — `~/.hermes/plugin-data/opentodo-kanban-sync/state.json`
    (`Hermes board:task id` → OpenTodo task id, last status, last section,
-   comment markers, pending flag, reverse flags). Written atomically (`tmp` +
-   `os.replace`) under an `flock`. Idempotent: deterministic `client_request_id`
-   (`hermes-kanban-<board>-<task>`) plus title adoption when state is lost.
+   comment markers, pending flag, reverse flags, `gone` flag). Written atomically
+   (`tmp` + `os.replace`) under an `flock`. Idempotent: deterministic
+   `client_request_id` (`hermes-kanban-<board>-<task>`) plus title adoption when
+   state is lost.
 3. **Create** — every non-archived card gets an OpenTodo task in `Kanban`
    with the card title, a plain-text 800-char body excerpt redacted for
    secrets plus `Hermes card <task_id>`, and the assignee mapped from the
@@ -55,6 +56,22 @@ Verified live on 2026-12-21: after `complete_tasks` a task disappears from
 plugin therefore **moves the task to Done and posts the completion comment
 without calling `complete_tasks`** by default. Set `complete_on_done: true` to
 also complete the OpenTodo task (it then drops out of the open board).
+
+### Deleted OpenTodo tasks (`gone`)
+
+If a mirrored OpenTodo task is deleted or trashed, the MCP server answers
+`not_found` (`no such task (unknown, deleted, or not visible to you); nothing
+was changed`). Retrying that `ot_id` can never succeed, so the plugin marks the
+state entry `gone: true`, clears `pending` and stops calling that `ot_id`
+(a `done` card also gets `completed: true`). Only errors that clearly mean
+"absent" (`not_found`, HTTP 404/410, "no such task" / "task not found") do
+this — transient failures (HTTP 5xx, 429 rate limit, transport/timeout,
+budget, auth) keep `pending` and retry.
+
+A gone entry is **not** recreated just because the OpenTodo task disappeared.
+Only a real Hermes-side change (status transition, title edit, or a new Hermes
+comment) rebuilds the mirror as a fresh OpenTodo task (new `ot_id`, new
+`client_request_id` suffix `-r<N>`, markers reset).
 
 ### Reverse sync (OpenTodo done → Hermes complete)
 
@@ -118,7 +135,10 @@ cd ~/.hermes/plugins/opentodo-kanban-sync && uv run --with pytest pytest -q
 Fake MCP transport + temp SQLite board + stub completion hook; covers create,
 idempotent re-sync, status moves, comment dedupe, blocked once per reason,
 missing token, MCP error → pending retry, auth 401 no-op, unmapped profile,
-archived skip, secret redaction, and reverse sync (OpenTodo-side completion
-completes the Hermes card once, plugin-driven completion not re-processed,
-running card deferred then completed after release, already-done no-op,
-refusal retry, `reverse_sync: false` opt-out, state persistence/idempotency).
+archived skip, secret redaction, deleted OpenTodo task → `gone` once / pending
+cleared / no repeat call / no blind recreate (rebuilt only after a Hermes-side
+change), transient error stays pending, absent-vs-transient error
+classification, and reverse sync (OpenTodo-side completion completes the Hermes
+card once, plugin-driven completion not re-processed, running card deferred
+then completed after release, already-done no-op, refusal retry,
+`reverse_sync: false` opt-out, state persistence/idempotency).
