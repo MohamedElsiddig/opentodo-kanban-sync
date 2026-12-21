@@ -22,5 +22,16 @@
   "request_timeout": 4.0,
   "max_tasks_per_tick": 25,
   "complete_on_done": false,
-  "reverse_sync": true
+  "reverse_sync": true,
+  "project_cache_ttl_seconds": 900,
+  "write_calls_per_minute": 30,
+  "max_items_per_call": 50,
+  "daily_item_limit": 1000,
+  "retry_backoff_seconds": 15,
+  "retry_backoff_max_seconds": 900,
+  "hook_budget_seconds": 3.0,
+  "cli_timeout_seconds": 30,
+  "prune_archived_after_seconds": 604800,
+  "max_gone_entries": 200,
+  "gone_retention_seconds": 2592000
 }

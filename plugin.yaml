@@ -1,7 +1,7 @@
 name: opentodo-kanban-sync
 label: OpenTodo Kanban Mirror
 kind: standalone
-version: 0.2.1
+version: 0.3.0
 description: >
   Mirrors every Hermes kanban card into OpenTodo's Agents workspace board
   (project Kanban): creates an OpenTodo task per card assigned to the agent
@@ -120,3 +120,62 @@ config_schema:
       (result text records the OpenTodo task id). Cards that are already done are
       a no-op; cards currently running under a worker claim are deferred until
       the claim is released. Hermes cards are never reopened.
+  project_cache_ttl_seconds:
+    type: number
+    default: 900
+    label: Project cache TTL (seconds)
+    description: >-
+      How long a resolved OpenTodo project/section cache is reused before
+      list_projects is called again. A stale-cache failure also forces a refresh.
+  write_calls_per_minute:
+    type: int
+    default: 30
+    label: Write calls per minute
+    description: >-
+      Token-bucket cap for OpenTodo write calls (create_tasks, move_tasks,
+      add_comment, complete_tasks) per minute; persisted in state across ticks.
+  max_items_per_call:
+    type: int
+    default: 50
+    label: Max items per write call
+    description: Maximum items batched into one create_tasks, move_tasks or complete_tasks call.
+  daily_item_limit:
+    type: int
+    default: 1000
+    label: Daily item limit
+    description: Maximum items written to OpenTodo per day, tracked in the persisted pacer state.
+  retry_backoff_seconds:
+    type: number
+    default: 15
+    label: Retry backoff (seconds)
+    description: Base delay for a failed entry; doubles per attempt and is capped by the max.
+  retry_backoff_max_seconds:
+    type: number
+    default: 900
+    label: Retry backoff max (seconds)
+    description: Upper bound on the per-entry retry delay.
+  hook_budget_seconds:
+    type: number
+    default: 3.0
+    label: Task hook budget (seconds)
+    description: Hard time budget for a single-card task hook sync (claimed/updated/completed/blocked).
+  cli_timeout_seconds:
+    type: int
+    default: 30
+    label: CLI timeout (seconds)
+    description: Timeout for the hermes kanban complete CLI fallback; also bounded by the remaining tick budget.
+  prune_archived_after_seconds:
+    type: number
+    default: 604800
+    label: Prune archived entries after (seconds)
+    description: Drop tracked state entries for cards archived longer than this (based on last synced_at).
+  max_gone_entries:
+    type: int
+    default: 200
+    label: Max gone entries
+    description: Keep at most this many gone (deleted OpenTodo task) state entries; oldest by gone_at are dropped.
+  gone_retention_seconds:
+    type: number
+    default: 2592000
+    label: Gone entry retention (seconds)
+    description: Drop gone entries older than this unless the Hermes card is still on the board.
