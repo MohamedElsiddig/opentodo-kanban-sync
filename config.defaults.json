@@ -21,5 +21,6 @@
   "budget_seconds": 8.0,
   "request_timeout": 4.0,
   "max_tasks_per_tick": 25,
-  "complete_on_done": false
+  "complete_on_done": false,
+  "reverse_sync": true
 }

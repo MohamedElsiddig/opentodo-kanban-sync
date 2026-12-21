@@ -1,11 +1,13 @@
 """OpenTodo kanban mirror core.
 
-One-way mirror: Hermes kanban board DB (opened read-only) -> OpenTodo project
-``Kanban`` in workspace ``Agents``. Hermes kanban stays the source of truth;
-nothing in Hermes state is mutated and no exception ever escapes into a kanban
-hook (every entry point is wrapped in ``try/except``).
+Hermes kanban is the source of truth. Forward: the Hermes kanban board DB is
+read (read-only SQLite) and mirrored to the OpenTodo project ``Kanban`` in
+workspace ``Agents``. Reverse (optional, ``reverse_sync``): a mirrored OpenTodo
+task completed on the OpenTodo side completes its Hermes card through the
+supported Hermes kanban API (never a raw SQL write). No exception ever escapes
+into a kanban hook (every entry point is wrapped in ``try/except``).
 
-Stdlib only (urllib + sqlite3).
+Stdlib only (urllib + sqlite3); the reverse-side Hermes API is imported lazily.
 """
 
 from __future__ import annotations
@@ -15,7 +17,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.error
@@ -70,6 +74,7 @@ DEFAULTS_FALLBACK = {
     "request_timeout": 4.0,
     "max_tasks_per_tick": 25,
     "complete_on_done": False,
+    "reverse_sync": True,
 }
 
 MAX_SEEN_COMMENT_MARKERS = 80
@@ -251,7 +256,7 @@ class McpClient:
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
             "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
-            "User-Agent": "hermes-opentodo-kanban-sync/0.1",
+            "User-Agent": "hermes-opentodo-kanban-sync/0.2",
         }
         req = urllib.request.Request(
             self.url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST",
@@ -275,7 +280,7 @@ class McpClient:
         self._rpc("initialize", {
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": {"name": PLUGIN_NAME, "version": "0.1.0"},
+            "clientInfo": {"name": PLUGIN_NAME, "version": "0.2.0"},
         })
         self._initialized = True
 
@@ -499,7 +504,7 @@ def build_description(card: dict, token: str = "") -> str:
 class SyncEngine:
     def __init__(self, cfg: dict, *, client: Any = None, db_path: Optional[Path] = None,
                  state_path: Optional[Path] = None, deadline: Optional[float] = None,
-                 token: Optional[str] = None):
+                 token: Optional[str] = None, complete_card: Any = None):
         self.cfg = normalize_config(cfg)
         self.token = token if token is not None else read_token(self.cfg)
         self.db_path = Path(db_path) if db_path else None
@@ -509,8 +514,12 @@ class SyncEngine:
             str(self.cfg["mcp_url"]), self.token,
             timeout=float(self.cfg.get("request_timeout") or 4.0), deadline=self.deadline,
         )
+        # Reverse-sync completion hook: (board, task_id, result_text, metadata) -> (ok, reason).
+        # Default goes through the supported Hermes kanban API; tests inject a stub.
+        self.complete_card = complete_card if complete_card is not None else self._complete_hermes_card
         self.summary: dict = {"created": 0, "moved": 0, "commented": 0, "completed": 0,
-                              "pending": 0, "skipped": 0, "errors": []}
+                              "pending": 0, "skipped": 0, "errors": [],
+                              "reverse_completed": 0, "reverse_pending": 0, "reverse_noop": 0}
         self._warned_logged: set = set()
 
     # ---- helpers -----------------------------------------------------------
@@ -777,6 +786,205 @@ class SyncEngine:
             self.summary["errors"].append(str(exc)[:160])
         self._save(state)
 
+    # ---- reverse sync: OpenTodo-side done -> Hermes card complete ----------
+    def _completed_ot_tasks(self, project_id: str) -> dict:
+        """OpenTodo task id -> completed_at for completed tasks in the mirror project."""
+        done: dict = {}
+        cursor: Optional[str] = None
+        for _ in range(10):
+            args: dict = {"project_id": project_id, "include_completed": True, "limit": 200}
+            if cursor:
+                args["cursor"] = cursor
+            res = self.client.call_tool("list_tasks", args)
+            for task in res.get("tasks") or []:
+                if not isinstance(task, dict):
+                    continue
+                tid = str(task.get("id") or "")
+                if tid and task.get("completed"):
+                    done[tid] = task.get("completed_at")
+            cursor = res.get("next_cursor")
+            if not cursor or self._budget_left() <= 1.0:
+                break
+        return done
+
+    def _complete_hermes_card(self, board: str, task_id: str,
+                              result_text: str, metadata: dict) -> tuple[bool, str]:
+        """Complete a Hermes card via the supported kanban API (never raw SQL).
+
+        Primary: ``hermes_cli.kanban_db.complete_task`` on a ``connect_closing``
+        connection — the same call ``hermes kanban complete`` makes. Fallback when
+        hermes_cli is not importable: the ``hermes kanban complete`` CLI.
+        ``force`` is never passed; running cards are filtered out before this.
+        """
+        try:
+            try:
+                import hermes_cli.kanban_db as kb  # type: ignore
+                import hermes_cli.kanban_db_connect as kbc  # type: ignore
+            except ImportError:
+                root = hermes_root() / "hermes-agent"
+                if str(root) not in sys.path:
+                    sys.path.insert(0, str(root))
+                import hermes_cli.kanban_db as kb  # type: ignore
+                import hermes_cli.kanban_db_connect as kbc  # type: ignore
+        except Exception:
+            kb = None  # type: ignore
+            kbc = None  # type: ignore
+        if kb is not None and kbc is not None:
+            try:
+                with kbc.connect_closing(db_path=self.db_path) as conn:
+                    ok = kb.complete_task(
+                        conn, task_id, result=result_text, summary=result_text,
+                        metadata=metadata, force=False,
+                    )
+                if ok:
+                    return True, "completed"
+                return False, "refused by kanban API (status not completable or open parents)"
+            except kb.LiveClaimError:
+                return False, "live worker claim on the card"
+            except kb.EmptyCompletionError as exc:
+                return False, f"empty completion: {exc}"
+            except Exception as exc:  # noqa: BLE001 - fall through to the CLI
+                log_line(self.cfg, f"reverse: kanban API call failed ({type(exc).__name__}); trying CLI")
+        exe = shutil.which("hermes")
+        if not exe:
+            return False, "hermes CLI not found"
+        cmd = [exe, "kanban", "--board", str(board), "complete", task_id,
+               "--result", result_text, "--summary", result_text,
+               "--metadata", json.dumps(metadata, sort_keys=True)]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"CLI error: {type(exc).__name__}: {exc}"
+        if proc.returncode == 0:
+            return True, "completed"
+        tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        return False, (tail[-1] if tail else f"CLI exit {proc.returncode}")[:200]
+
+    def reverse_pass(self, state: dict, project: dict, board: str) -> None:
+        """Complete Hermes cards whose mirrored OpenTodo task was completed in OpenTodo.
+
+        Direction guard: only cards whose Hermes status is not ``done`` are
+        candidates; plugin-driven completions (``complete_on_done``) always leave
+        the Hermes card ``done`` first, so they are marked ``rev_done`` no-op and
+        never re-processed. Running cards are protected: the completion is
+        deferred (``reverse_pending``) until the active worker claim is released —
+        the plugin never completes a running card and never kills a worker.
+        """
+        if not self.cfg.get("reverse_sync", True):
+            return
+        if self.db_path is None or not self.db_path.exists():
+            return
+        now = int(time.time())
+        changed = False
+        cards_by_id = {str(c.get("id")): c for c in read_cards(self.db_path)}
+        candidates: list[tuple[str, dict, str, dict]] = []
+        prefix = f"{board}:"
+        for key, entry in (state.get("tasks") or {}).items():
+            if not isinstance(entry, dict) or not entry.get("ot_id"):
+                continue
+            if not str(key).startswith(prefix):
+                continue
+            if entry.get("rev_done"):
+                continue
+            task_id = str(key)[len(prefix):]
+            card = cards_by_id.get(task_id)
+            if card is None:
+                continue  # archived or gone: nothing to complete
+            status = str(card.get("status") or "").strip()
+            if status in ("done", "archived"):
+                # Already closed on the Hermes side (normal completion or a
+                # plugin-driven complete_on_done). Never re-complete, never reopen.
+                entry["rev_done"] = now
+                entry["rev_done_reason"] = f"hermes_{status}"
+                if entry.get("reverse_pending"):
+                    entry["reverse_pending"] = False
+                    entry.pop("reverse_pending_error", None)
+                    entry.pop("reverse_pending_since", None)
+                self.summary["reverse_noop"] += 1
+                changed = True
+                continue
+            if status == "running":
+                # Active worker claim: do not yank the card; retry once released.
+                if not entry.get("reverse_pending"):
+                    entry["reverse_pending"] = True
+                    entry["reverse_pending_since"] = now
+                    entry["reverse_pending_error"] = "hermes card is running; deferred"
+                    self._log(f"reverse: {key} is running; OpenTodo completion deferred")
+                    changed = True
+                self.summary["reverse_pending"] += 1
+                continue
+            candidates.append((str(key), entry, task_id, card))
+        if not candidates:
+            if changed:
+                self._save(state)
+            return
+        try:
+            completed = self._completed_ot_tasks(str(project.get("id")))
+        except McpError as exc:
+            if exc.auth:
+                raise
+            self.summary["errors"].append(f"reverse list_tasks: {exc}"[:160])
+            if changed:
+                self._save(state)
+            return
+        for key, entry, task_id, _card in candidates:
+            ot_id = str(entry["ot_id"])
+            if ot_id not in completed:
+                continue
+            if self._budget_left() <= 0.3:
+                break  # remaining cards are picked up on the next tick
+            completed_at = completed.get(ot_id)
+            stamp = f", {completed_at}" if completed_at else ""
+            result_text = f"Completed in OpenTodo by Mohamed (mirrored task {ot_id}{stamp})"
+            metadata = {
+                "reverse_sync": True,
+                "source": PLUGIN_NAME,
+                "opentodo_task_id": ot_id,
+                "opentodo_completed_at": completed_at,
+            }
+            try:
+                _SUPPRESS_TASK_HOOKS.add(task_id)
+                ok, reason = self.complete_card(board, task_id, result_text, metadata)
+            except Exception as exc:  # noqa: BLE001 - never escape
+                ok, reason = False, f"{type(exc).__name__}: {exc}"
+            finally:
+                _SUPPRESS_TASK_HOOKS.discard(task_id)
+            if not ok:
+                if not entry.get("reverse_pending"):
+                    self._log(f"reverse: cannot complete {key} from OpenTodo yet ({reason}); will retry")
+                entry["reverse_pending"] = True
+                entry["reverse_pending_since"] = entry.get("reverse_pending_since") or now
+                entry["reverse_pending_error"] = str(reason)[:160]
+                self.summary["reverse_pending"] += 1
+                changed = True
+                self._save(state)
+                continue
+            entry["rev_done"] = now
+            entry["rev_done_reason"] = "reverse_completed"
+            entry["rev_result"] = result_text
+            # Forward pass bookkeeping: the OT task is already completed by the
+            # human, so do not call complete_tasks again, do not move it between
+            # sections and do not post a duplicate Completed comment.
+            entry["completed"] = True
+            entry["last_status"] = "done"
+            entry["status"] = "done"
+            entry["section"] = self._section_name("done")
+            seen = [str(m) for m in (entry.get("seen") or [])]
+            if "status:done" not in seen:
+                seen.append("status:done")
+            entry["seen"] = seen
+            entry["reverse_pending"] = False
+            entry.pop("reverse_pending_error", None)
+            entry.pop("reverse_pending_since", None)
+            entry["pending"] = False
+            entry["synced_at"] = now
+            self.summary["reverse_completed"] += 1
+            self._log(f"reverse: completed Hermes card {key} from OpenTodo task {ot_id}")
+            changed = True
+            self._save(state)
+        if changed:
+            self._save(state)
+
     # ---- reconcile pass ----------------------------------------------------
     def reconcile(self, board: Optional[str] = None, task_id: Optional[str] = None) -> dict:
         board = (board or str(self.cfg.get("board") or "default")).strip() or "default"
@@ -843,12 +1051,28 @@ class SyncEngine:
                     entry = state.get("tasks", {}).get(key)
                     if entry is not None:
                         self._mark_pending(state, entry, exc)
+            # Reverse pass (OpenTodo-side completion -> Hermes card complete) runs
+            # after the forward pass so a card completed here is never re-synced
+            # from the stale forward snapshot in the same tick.
+            if self.cfg.get("reverse_sync", True) and self._budget_left() > 0.3:
+                try:
+                    self.reverse_pass(state, project, board)
+                except McpError as exc:
+                    if exc.auth:
+                        self._warn_auth(state, exc)
+                    else:
+                        self.summary["errors"].append(f"reverse: {exc}"[:160])
+                except Exception as exc:  # noqa: BLE001
+                    self.summary["errors"].append(f"reverse: {type(exc).__name__}: {exc}"[:160])
             state.setdefault("meta", {})["last_run"] = int(time.time())
             self._save(state)
-            if any(self.summary[k] for k in ("created", "moved", "commented", "completed", "pending")):
+            if any(self.summary[k] for k in ("created", "moved", "commented", "completed", "pending",
+                                             "reverse_completed", "reverse_pending")):
                 self._log(
                     f"board={board} created={self.summary['created']} moved={self.summary['moved']} "
                     f"commented={self.summary['commented']} completed={self.summary['completed']} "
+                    f"reverse_completed={self.summary['reverse_completed']} "
+                    f"reverse_pending={self.summary['reverse_pending']} "
                     f"pending={self.summary['pending']} errors={self.summary['errors']}"
                 )
             return self.summary
@@ -907,6 +1131,9 @@ def _safe_run(board: Optional[str] = None, task_id: Optional[str] = None) -> Opt
 
 
 _CTX_CONFIG: Optional[dict] = None
+# Task ids whose lifecycle hooks are being fired by the plugin's own reverse
+# completion; the hook handler must not re-enter reconcile for them.
+_SUPPRESS_TASK_HOOKS: set = set()
 
 
 def handle_dispatch_tick(**kwargs: Any) -> None:
@@ -919,7 +1146,7 @@ def handle_dispatch_tick(**kwargs: Any) -> None:
 def _handle_task_hook(kind: str, **kwargs: Any) -> None:
     try:
         task_id = kwargs.get("task_id")
-        if not task_id:
+        if not task_id or str(task_id) in _SUPPRESS_TASK_HOOKS:
             return
         _safe_run(board=kwargs.get("board") or None, task_id=str(task_id))
     except Exception:  # noqa: BLE001

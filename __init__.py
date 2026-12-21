@@ -12,10 +12,16 @@ import sys
 from pathlib import Path
 
 _PLUGIN_DIR = Path(__file__).resolve().parent
-if str(_PLUGIN_DIR) not in sys.path:
-    sys.path.insert(0, str(_PLUGIN_DIR))
-
-import sync as _sync  # noqa: E402
+if __package__:
+    # Loaded by Hermes as a package (hermes_plugins.opentodo_kanban_sync).
+    # A relative submodule import is evicted on plugin reload; a bare
+    # top-level ``import sync`` would leave stale code cached in sys.modules
+    # and keep an old version running after a reload.
+    from . import sync as _sync  # noqa: E402
+else:
+    if str(_PLUGIN_DIR) not in sys.path:
+        sys.path.insert(0, str(_PLUGIN_DIR))
+    import sync as _sync  # noqa: E402
 
 
 def _load_settings(ctx) -> dict:

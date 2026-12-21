@@ -1,15 +1,17 @@
 name: opentodo-kanban-sync
 label: OpenTodo Kanban Mirror
 kind: standalone
-version: 0.1.0
+version: 0.2.0
 description: >
   Mirrors every Hermes kanban card into OpenTodo's Agents workspace board
   (project Kanban): creates an OpenTodo task per card assigned to the agent
   account of the card's assignee, moves it between To do / In progress / Done
   as the Hermes status changes, and mirrors Hermes card comments, block
-  reasons and completion summaries as OpenTodo comments. Hermes kanban stays
-  the source of truth; the plugin only reads the board DB and never mutates
-  Hermes state.
+  reasons and completion summaries as OpenTodo comments. Reverse sync
+  (reverse_sync, default on): when a mirrored task is ticked completed in
+  OpenTodo, the matching Hermes card is completed through the Hermes kanban
+  API (skipped while the card is running). Hermes kanban stays the source of
+  truth and the history view.
 author: MohamedElsiddig
 requires_hermes: ">=0.23.0"
 provides_hooks:
@@ -108,3 +110,13 @@ config_schema:
       Default false: completed OpenTodo tasks drop out of the open board listing
       (verified live), so the mirror moves the task to Done and comments the
       result instead.
+  reverse_sync:
+    type: bool
+    default: true
+    label: Reverse sync (OpenTodo done -> Hermes complete)
+    description: >-
+      When true, a mirrored OpenTodo task that is completed on the OpenTodo side
+      completes its matching Hermes kanban card through the Hermes kanban API
+      (result text records the OpenTodo task id). Cards that are already done are
+      a no-op; cards currently running under a worker claim are deferred until
+      the claim is released. Hermes cards are never reopened.

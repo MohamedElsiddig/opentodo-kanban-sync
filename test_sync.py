@@ -57,11 +57,17 @@ class FakeMcp:
                 ],
             }]}
         if name == "list_tasks":
-            return {"tasks": [
-                {"id": tid, "section_id": t["section_id"],
-                 "untrusted_text": {"title": t["title"]}}
-                for tid, t in self.tasks.items()
-            ]}
+            out = []
+            for tid, t in self.tasks.items():
+                if t.get("completed") and not arguments.get("include_completed"):
+                    continue
+                out.append({
+                    "id": tid, "section_id": t["section_id"],
+                    "untrusted_text": {"title": t["title"]},
+                    "completed": bool(t.get("completed")),
+                    "completed_at": t.get("completed_at"),
+                })
+            return {"tasks": out}
         if name == "create_tasks":
             out = []
             for item in arguments["items"]:
@@ -88,6 +94,7 @@ class FakeMcp:
         if name == "complete_tasks":
             for tid in arguments["ids"]:
                 self.tasks[tid]["completed"] = True
+                self.tasks[tid]["completed_at"] = "2026-12-21T12:00:00Z"
             return {"changed": len(arguments["ids"]), "results": [{"id": i, "status": "completed"} for i in arguments["ids"]]}
         if name == "add_comment":
             cid = arguments.get("id") or f"c-{self._seq}-{len(self.comments)}"
@@ -184,17 +191,55 @@ def make_cfg(tmp_path: Path, **overrides) -> dict:
         "request_timeout": 3.0,
         "max_tasks_per_tick": 25,
         "complete_on_done": False,
+        "reverse_sync": True,
     }
     cfg.update(overrides)
     return cfg
 
 
 def run_sync(tmp_path: Path, mcp: FakeMcp, db: Path, *, token: str | None = TOKEN,
-             cfg_overrides: dict | None = None, task_id: str | None = None) -> dict:
+             cfg_overrides: dict | None = None, task_id: str | None = None,
+             complete_card=None) -> dict:
     cfg = make_cfg(tmp_path, **(cfg_overrides or {}))
     engine = sync.SyncEngine(cfg, client=mcp, db_path=db, state_path=tmp_path / "state.json",
-                             token=TOKEN if token is None else token)
+                             token=TOKEN if token is None else token,
+                             complete_card=complete_card)
     return engine.reconcile(board="default", task_id=task_id)
+
+
+class FakeCompleter:
+    """Stub for the Hermes kanban complete call; flips the temp DB row like the real API."""
+
+    def __init__(self, db: Path, *, allow: bool = True):
+        self.db = db
+        self.allow = allow
+        self.calls: list[dict] = []
+
+    def __call__(self, board: str, task_id: str, result_text: str, metadata: dict):
+        self.calls.append({"board": board, "task_id": task_id, "result": result_text,
+                           "metadata": metadata})
+        if not self.allow:
+            return False, "refused by kanban API"
+        conn = sqlite3.connect(self.db)
+        conn.execute("UPDATE tasks SET status = 'done', result = ? WHERE id = ? AND status != 'done'",
+                     (result_text, task_id))
+        conn.commit()
+        conn.close()
+        return True, "completed"
+
+
+def task_status(db: Path, task_id: str) -> str:
+    conn = sqlite3.connect(db)
+    row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    conn.close()
+    return row[0] if row else ""
+
+
+def task_result(db: Path, task_id: str) -> str:
+    conn = sqlite3.connect(db)
+    row = conn.execute("SELECT result FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    conn.close()
+    return row[0] if row and row[0] else ""
 
 
 def load_state(tmp_path: Path) -> dict:
@@ -416,3 +461,207 @@ def test_secrets_redacted_from_description(tmp_path):
     assert "supersecretvalue123" not in desc
     assert "abcdefghijklmnop1234567890" not in desc
     assert "Hermes card t_abc" in desc
+
+
+# --------------------------------------------------------------------------
+# reverse sync: OpenTodo-side completion -> Hermes card complete
+
+
+def test_ot_completion_completes_hermes_card_once(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", "Card to finish", status="ready", assignee="alfred")
+    mcp = FakeMcp()
+    completer = FakeCompleter(db)
+    run_sync(tmp_path, mcp, db, complete_card=completer)
+    ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
+    # Mohamed ticks the mirrored task completed in OpenTodo
+    mcp.tasks[ot_id]["completed"] = True
+    mcp.tasks[ot_id]["completed_at"] = "2026-12-21T13:05:00Z"
+
+    summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary["reverse_completed"] == 1
+    assert len(completer.calls) == 1
+    call = completer.calls[0]
+    assert call["task_id"] == "t_abc"
+    assert call["result"].startswith("Completed in OpenTodo by Mohamed (mirrored task ")
+    assert ot_id in call["result"]
+    assert call["metadata"]["opentodo_task_id"] == ot_id
+    assert call["metadata"]["reverse_sync"] is True
+    assert task_status(db, "t_abc") == "done"
+    assert ot_id in task_result(db, "t_abc")
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["rev_done_reason"] == "reverse_completed"
+    assert entry["completed"] is True
+    assert entry["last_status"] == "done"
+    assert entry["pending"] is False
+
+    # second and third tick: one-shot, no duplicate completion / comment / OT write
+    completes_before = len(mcp.tool_calls("complete_tasks"))
+    comments_before = len(mcp.comments)
+    run_sync(tmp_path, mcp, db, complete_card=completer)
+    run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert len(completer.calls) == 1
+    assert len(mcp.tool_calls("complete_tasks")) == completes_before
+    assert len(mcp.comments) == comments_before
+
+
+def test_plugin_driven_completion_not_reprocessed(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", status="running")
+    mcp = FakeMcp()
+    completer = FakeCompleter(db)
+    run_sync(tmp_path, mcp, db, cfg_overrides={"complete_on_done": True}, complete_card=completer)
+    ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
+    # Hermes completes the card -> plugin ticks OT done
+    set_status(db, "t_abc", "done", result="worker finished")
+    run_sync(tmp_path, mcp, db, cfg_overrides={"complete_on_done": True}, complete_card=completer)
+    assert mcp.tasks[ot_id]["completed"] is True
+    assert len(mcp.tool_calls("complete_tasks")) == 1
+    # the OT completion was plugin-driven: reverse sync must not touch the card
+    assert completer.calls == []
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["rev_done_reason"] == "hermes_done"
+    run_sync(tmp_path, mcp, db, cfg_overrides={"complete_on_done": True}, complete_card=completer)
+    assert completer.calls == []
+    assert len(mcp.tool_calls("complete_tasks")) == 1
+    assert task_result(db, "t_abc") == "worker finished"
+
+
+def test_running_card_protected_then_completed_after_release(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", status="running")
+    mcp = FakeMcp()
+    completer = FakeCompleter(db)
+    run_sync(tmp_path, mcp, db, complete_card=completer)
+    ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
+    mcp.tasks[ot_id]["completed"] = True
+    mcp.tasks[ot_id]["completed_at"] = "2026-12-21T13:05:00Z"
+
+    # card is under a live worker claim: never yank it
+    summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary["reverse_completed"] == 0
+    assert summary["reverse_pending"] >= 1
+    assert completer.calls == []
+    assert task_status(db, "t_abc") == "running"
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["reverse_pending"] is True
+    assert "running" in entry["reverse_pending_error"]
+    assert "rev_done" not in entry
+    # still running on the next tick: still deferred, no completion call
+    run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert completer.calls == []
+
+    # worker claim released (card blocked) -> next tick completes it
+    set_status(db, "t_abc", "blocked")
+    summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary["reverse_completed"] == 1
+    assert len(completer.calls) == 1
+    assert task_status(db, "t_abc") == "done"
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["reverse_pending"] is False
+    assert entry["rev_done_reason"] == "reverse_completed"
+
+
+def test_running_card_finished_by_worker_is_noop(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", status="running")
+    mcp = FakeMcp()
+    completer = FakeCompleter(db)
+    run_sync(tmp_path, mcp, db, complete_card=completer)
+    ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
+    mcp.tasks[ot_id]["completed"] = True
+    run_sync(tmp_path, mcp, db, complete_card=completer)
+    # worker finishes the card itself before the OT tick matters
+    set_status(db, "t_abc", "done", result="worker done")
+    summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary["reverse_completed"] == 0
+    assert completer.calls == []
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["rev_done_reason"] == "hermes_done"
+    assert entry["reverse_pending"] is False
+    assert task_result(db, "t_abc") == "worker done"
+
+
+def test_already_done_card_is_noop(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", status="running")
+    mcp = FakeMcp()
+    completer = FakeCompleter(db)
+    run_sync(tmp_path, mcp, db, complete_card=completer)
+    ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
+    # Hermes card closed by normal flow; OT task later completed by hand
+    set_status(db, "t_abc", "done", result="done by worker")
+    mcp.tasks[ot_id]["completed"] = True
+    summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary["reverse_completed"] == 0
+    assert summary["reverse_noop"] == 1
+    assert completer.calls == []
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["rev_done_reason"] == "hermes_done"
+    assert task_result(db, "t_abc") == "done by worker"
+
+
+def test_reverse_refusal_retries_then_completes(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", status="ready")
+    mcp = FakeMcp()
+    completer = FakeCompleter(db, allow=False)
+    run_sync(tmp_path, mcp, db, complete_card=completer)
+    ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
+    mcp.tasks[ot_id]["completed"] = True
+
+    summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary["reverse_completed"] == 0
+    assert summary["reverse_pending"] == 1
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["reverse_pending"] is True
+    assert "refused" in entry["reverse_pending_error"]
+    assert "rev_done" not in entry
+    assert task_status(db, "t_abc") == "ready"
+
+    completer.allow = True
+    summary = run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert summary["reverse_completed"] == 1
+    assert task_status(db, "t_abc") == "done"
+    entry = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert entry["rev_done_reason"] == "reverse_completed"
+    assert entry["reverse_pending"] is False
+    assert "reverse_pending_error" not in entry
+
+
+def test_reverse_sync_disabled_by_config(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", status="ready")
+    mcp = FakeMcp()
+    completer = FakeCompleter(db)
+    run_sync(tmp_path, mcp, db, cfg_overrides={"reverse_sync": False}, complete_card=completer)
+    ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
+    mcp.tasks[ot_id]["completed"] = True
+    summary = run_sync(tmp_path, mcp, db, cfg_overrides={"reverse_sync": False}, complete_card=completer)
+    assert summary["reverse_completed"] == 0
+    assert completer.calls == []
+    assert task_status(db, "t_abc") == "ready"
+    assert "rev_done" not in load_state(tmp_path)["tasks"]["default:t_abc"]
+
+
+def test_reverse_state_persists_across_engines(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t_abc", status="ready")
+    mcp = FakeMcp()
+    completer = FakeCompleter(db)
+    run_sync(tmp_path, mcp, db, complete_card=completer)
+    ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
+    mcp.tasks[ot_id]["completed"] = True
+    mcp.tasks[ot_id]["completed_at"] = "2026-12-21T13:05:00Z"
+    run_sync(tmp_path, mcp, db, complete_card=completer)
+    assert len(completer.calls) == 1
+    # state persisted on disk with the one-shot markers
+    stored = load_state(tmp_path)["tasks"]["default:t_abc"]
+    assert stored["rev_done_reason"] == "reverse_completed"
+    assert stored["rev_result"].startswith("Completed in OpenTodo by Mohamed")
+    assert stored["completed"] is True
+    # a brand-new engine (simulated restart) reading the persisted state is idempotent
+    fresh = FakeCompleter(db)
+    run_sync(tmp_path, mcp, db, complete_card=fresh)
+    assert fresh.calls == []
+
