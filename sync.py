@@ -33,14 +33,23 @@ from typing import Any, Optional
 PLUGIN_DIR = Path(__file__).resolve().parent
 PLUGIN_NAME = "opentodo-kanban-sync"
 
-SECTION_KEYS = ("triage", "todo", "ready", "in_progress", "blocked", "review", "done")
-# scheduled cards live in Todo; archived cards live in Done.
+SECTION_KEYS = (
+    "triage",
+    "todo",
+    "scheduled",
+    "ready",
+    "running",
+    "blocked",
+    "review",
+    "done",
+)
+# archived cards live in Done.
 STATUS_TO_SECTION_KEY = {
     "triage": "triage",
     "todo": "todo",
     "ready": "ready",
-    "scheduled": "todo",
-    "running": "in_progress",
+    "scheduled": "scheduled",
+    "running": "running",
     "blocked": "blocked",
     "review": "review",
     "done": "done",
@@ -49,13 +58,19 @@ STATUS_TO_SECTION_KEY = {
 DEFAULT_SECTION_ORDER = [
     "Triage",
     "Todo",
+    "Scheduled",
     "Ready",
-    "In Progress",
+    "Running",
     "Blocked",
     "Review",
     "Done",
 ]
-_SECTION_RENAMES = {"To do": "Todo", "In progress": "In Progress", "Done": "Done"}
+_SECTION_RENAMES = {
+    "To do": "Todo",
+    "In progress": "In Progress",
+    "In Progress": "Running",
+    "Done": "Done",
+}
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 DEFAULT_ASSIGNEE_MAP = {}
@@ -68,8 +83,9 @@ DEFAULTS_FALLBACK = {
     "project_id": "",
     "section_triage": "Triage",
     "section_todo": "Todo",
+    "section_scheduled": "Scheduled",
     "section_ready": "Ready",
-    "section_in_progress": "In Progress",
+    "section_running": "Running",
     "section_blocked": "Blocked",
     "section_review": "Review",
     "section_done": "Done",
@@ -448,7 +464,7 @@ class McpClient:
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
             "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
-            "User-Agent": "hermes-opentodo-kanban-sync/0.4.0",
+            "User-Agent": "hermes-opentodo-kanban-sync/0.4.1",
         }
         req = urllib.request.Request(
             self.url,
@@ -551,7 +567,7 @@ class McpClient:
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": PLUGIN_NAME, "version": "0.4.0"},
+                "clientInfo": {"name": PLUGIN_NAME, "version": "0.4.1"},
             },
         )
         self._initialized = True
@@ -848,6 +864,11 @@ class StateStore:
         meta = raw.setdefault("meta", {})
         if not isinstance(meta.get("warned"), dict):
             meta["warned"] = {}
+        tasks = raw.get("tasks")
+        if isinstance(tasks, dict):
+            for entry in tasks.values():
+                if isinstance(entry, dict) and entry.get("section") == "In Progress":
+                    entry["section"] = "Running"
         return raw
 
     def load_locked(self, wait: float = 1.5) -> Optional[dict]:
@@ -1443,6 +1464,29 @@ class SyncEngine:
             project.pop("sections", None)
             project["resolved_at"] = 0
         migrations["v040_sections"] = True
+        return True
+
+    def _migrate_v041_sections(self, state: dict) -> bool:
+        meta = state.setdefault("meta", {})
+        migrations = meta.setdefault("migrations", {})
+        if migrations.get("v041_sections"):
+            return False
+        running_name = self._section_name("running")
+        tasks = state.get("tasks")
+        if isinstance(tasks, dict):
+            for entry in tasks.values():
+                if not isinstance(entry, dict):
+                    continue
+                section = entry.get("section")
+                if section == "In Progress" or (
+                    section == "Running" and running_name != "Running"
+                ):
+                    entry["section"] = running_name
+        project = state.get("project")
+        if isinstance(project, dict):
+            project.pop("sections", None)
+            project["resolved_at"] = 0
+        migrations["v041_sections"] = True
         return True
 
     def _invalidate_project(self, state: dict) -> None:
@@ -3249,7 +3293,15 @@ class SyncEngine:
         entry["section"] = ot_section or (str(sid) if sid is not None else None)
         open_names = {
             self._section_name(k)
-            for k in ("triage", "todo", "ready", "in_progress", "blocked", "review")
+            for k in (
+                "triage",
+                "todo",
+                "scheduled",
+                "ready",
+                "running",
+                "blocked",
+                "review",
+            )
         }
         if ot_section in open_names and not entry.get("section_noop"):
             self._log(
@@ -4556,6 +4608,8 @@ class SyncEngine:
         ):
             return self.summary
         if self._migrate_v040_sections(state):
+            self._save(state)
+        if self._migrate_v041_sections(state):
             self._save(state)
         db_path = self.db_path or board_db_path(board, self.cfg)
         self.db_path = db_path

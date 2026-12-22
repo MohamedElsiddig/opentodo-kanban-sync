@@ -9,11 +9,12 @@ Two-way mirror between the Hermes kanban board and an OpenTodo project:
 
 - **Hermes → OpenTodo**: every non-archived Hermes card becomes an OpenTodo task
   (one-time bootstrap backfill includes archived cards); section moves follow
-  the card status across seven configurable sections (`Triage`, `Todo`,
-  `Ready`, `In Progress`, `Blocked`, `Review`, `Done`, 1:1 with Hermes status),
-  comments and block reasons are mirrored, content edits (title, description,
-  priority, assignee) sync both ways with Hermes winning conflicts, and an
-  optional `complete_on_done` completes the OpenTodo task when the card is done.
+  the card status across eight configurable sections (`Triage`, `Todo`,
+  `Scheduled`, `Ready`, `Running`, `Blocked`, `Review`, `Done`, 1:1 with
+  Hermes status), comments and block reasons are mirrored, content edits
+  (title, description, priority, assignee) sync both ways with Hermes winning
+  conflicts, and an optional `complete_on_done` completes the OpenTodo task
+  when the card is done.
 - **OpenTodo → Hermes**: assigned open OpenTodo tasks become Hermes cards;
   OpenTodo-only edits/assignees/comments apply to Hermes; ticking a mirrored
   task done completes its Hermes card; unticking a reverse-completed task
@@ -105,13 +106,14 @@ Two-way mirror between the Hermes kanban board and an OpenTodo project:
 | `project_name` | `Kanban` | OpenTodo project inside the workspace. |
 | `project_id` | `""` | Optional fixed project id; empty = resolve by workspace + name (cached). |
 | `section_triage` | `Triage` | Section for `triage` cards. |
-| `section_todo` | `Todo` | Section for `todo` and `scheduled` cards. |
+| `section_todo` | `Todo` | Section for `todo` cards. |
+| `section_scheduled` | `Scheduled` | Section for `scheduled` cards. |
 | `section_ready` | `Ready` | Section for `ready` cards. |
-| `section_in_progress` | `In Progress` | Section for `running` cards. |
+| `section_running` | `Running` | Section for `running` cards. |
 | `section_blocked` | `Blocked` | Section for `blocked` cards. |
 | `section_review` | `Review` | Section for `review` cards. |
 | `section_done` | `Done` | Section for `done` and `archived` cards. |
-| `section_order` | `[Triage, Todo, Ready, In Progress, Blocked, Review, Done]` | Board section order used when creating/listing sections. |
+| `section_order` | `[Triage, Todo, Scheduled, Ready, Running, Blocked, Review, Done]` | Board section order used when creating/listing sections. |
 | `assignee_map` | `{}` | Hermes profile → OpenTodo member name map (reverse derived). |
 | `board` | `default` | Hermes kanban board slug to mirror. |
 | `state_file` | `""` | Empty = `~/.hermes/plugin-data/opentodo-kanban-sync/state.json`. |
@@ -195,8 +197,10 @@ call returns `None` and the next gateway start loads the plugin anyway; a full
 
 ## Current feature set
 
-Version 0.4.0: seven-section status parity, one-time bootstrap backfill both
-ways, content edits with three-way merge, priorities, comments both ways,
+Version 0.4.1: eight-section status parity (`Triage`, `Todo`, `Scheduled`,
+`Ready`, `Running`, `Blocked`, `Review`, `Done`; `In Progress` renamed to
+`Running`, one-time `v041_sections` migration), one-time bootstrap backfill
+both ways, content edits with three-way merge, priorities, comments both ways,
 tick-done completion, untick reopen, `gone` handling, pacing/backoff, pruning.
 See `README.md` for the detailed behaviour and `CHANGELOG.md` for version
 history.

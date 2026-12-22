@@ -1,15 +1,15 @@
 name: opentodo-kanban-sync
 label: OpenTodo Kanban Mirror
 kind: standalone
-version: 0.4.0
+version: 0.4.1
 description: >
   Two-way sync between the Hermes kanban board and an OpenTodo workspace board
   (project name configurable, default Kanban). Hermes -> OpenTodo mirrors every
   card (with a one-time bootstrap backfill): creates an OpenTodo task per card
   assigned to the agent account of the card's assignee, moves it across the
-  seven configurable sections (Triage / Todo / Ready / In Progress / Blocked /
-  Review / Done, creating missing project sections when allowed), mirrors
-  comments, block reasons and completion summaries, edits
+  eight configurable sections (Triage / Todo / Scheduled / Ready / Running /
+  Blocked / Review / Done, creating missing project sections when allowed),
+  mirrors comments, block reasons and completion summaries, edits
   title/description/priority/assignee via update_tasks, and mirrors priorities.
   OpenTodo -> Hermes creates Hermes cards for assigned open OpenTodo tasks,
   applies OpenTodo-only edits and assignees via a three-way merge, posts
@@ -66,16 +66,21 @@ config_schema:
     type: str
     default: "Todo"
     label: Todo section name
-    description: Section name for todo and scheduled cards.
+    description: Section name for todo cards.
+  section_scheduled:
+    type: str
+    default: "Scheduled"
+    label: Scheduled section name
+    description: Section name for scheduled cards.
   section_ready:
     type: str
     default: "Ready"
     label: Ready section name
     description: Section name for ready cards.
-  section_in_progress:
+  section_running:
     type: str
-    default: "In Progress"
-    label: In Progress section name
+    default: "Running"
+    label: Running section name
     description: Section name for running cards.
   section_blocked:
     type: str
@@ -94,7 +99,7 @@ config_schema:
     description: Section name for done and archived cards.
   section_order:
     type: list
-    default: ["Triage", "Todo", "Ready", "In Progress", "Blocked", "Review", "Done"]
+    default: ["Triage", "Todo", "Scheduled", "Ready", "Running", "Blocked", "Review", "Done"]
     label: Section order
     description: Order of the board sections, used when creating missing sections and listing resolved sections.
   assignee_map:

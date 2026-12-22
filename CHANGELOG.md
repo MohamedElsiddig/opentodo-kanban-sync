@@ -8,6 +8,29 @@
   host-specific URLs, workspace/roster names and example UUIDs from the repo.
 - Added `AGENTS.md`: install, configure and verify guide for agents.
 
+## 0.4.1
+
+Eight-section parity with the Hermes kanban board.
+
+- Match the Hermes kanban board's eight columns in exact order and titles:
+  `Triage`, `Todo`, `Scheduled`, `Ready`, `Running`, `Blocked`, `Review`,
+  `Done`. Status → section is one-to-one: `triage→Triage`, `todo→Todo`,
+  `scheduled→Scheduled`, `ready→Ready`, `running→Running`, `blocked→Blocked`,
+  `review→Review`, `done→Done`, `archived→Done`.
+- Config: added `section_scheduled` (default `Scheduled`) and `section_running`
+  (default `Running`); removed `section_in_progress`. `section_order` now
+  defaults to `[Triage, Todo, Scheduled, Ready, Running, Blocked, Review,
+  Done]`.
+- Legacy section names are renamed: `To do→Todo`, `In progress→In Progress`,
+  `In Progress→Running`. `StateStore.load` normalizes stale `In Progress`
+  entry sections to `Running`.
+- One-time state migration `meta.migrations.v041_sections`: renames stored
+  `In Progress` entries to the configured running section and clears the
+  cached project sections and `resolved_at` so all eight sections re-resolve.
+- Reverse sync: moves among the open sections (`Triage`, `Todo`, `Scheduled`,
+  `Ready`, `Running`, `Blocked`, `Review`) remain a documented no-op.
+- Bumped the plugin to 0.4.1.
+
 ## 0.4.0
 
 Two-way sync. Hermes kanban stays the source of truth and wins conflicts.

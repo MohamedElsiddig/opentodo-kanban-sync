@@ -22,7 +22,8 @@ PROJECT_ID = "1a2b3c4d-0001-4000-8000-000000000001"
 TRIAGE_ID = "0e6b1f2a-1111-4a11-8a11-111111111111"
 TODO_ID = "1a2b3c4d-0002-4000-8000-000000000002"
 READY_ID = "5d8a7c3e-2222-4b22-8b22-222222222222"
-IN_PROGRESS_ID = "1a2b3c4d-0003-4000-8000-000000000003"
+RUNNING_ID = "1a2b3c4d-0003-4000-8000-000000000003"
+SCHEDULED_ID = "2b3c4d5e-0005-4000-8000-000000000005"
 BLOCKED_ID = "6f9b8d4f-3333-4c33-8c33-333333333333"
 REVIEW_ID = "7a0c9e5a-4444-4d44-8d44-444444444444"
 DONE_ID = "1a2b3c4d-0004-4000-8000-000000000004"
@@ -31,8 +32,9 @@ TOKEN = "test-token-0123456789abcdef"
 DEFAULT_SECTION_IDS = {
     "Triage": TRIAGE_ID,
     "Todo": TODO_ID,
+    "Scheduled": SCHEDULED_ID,
     "Ready": READY_ID,
-    "In Progress": IN_PROGRESS_ID,
+    "Running": RUNNING_ID,
     "Blocked": BLOCKED_ID,
     "Review": REVIEW_ID,
     "Done": DONE_ID,
@@ -501,16 +503,18 @@ def make_cfg(tmp_path: Path, **overrides) -> dict:
         "project_id": "",
         "section_triage": "Triage",
         "section_todo": "Todo",
+        "section_scheduled": "Scheduled",
         "section_ready": "Ready",
-        "section_in_progress": "In Progress",
+        "section_running": "Running",
         "section_blocked": "Blocked",
         "section_review": "Review",
         "section_done": "Done",
         "section_order": [
             "Triage",
             "Todo",
+            "Scheduled",
             "Ready",
-            "In Progress",
+            "Running",
             "Blocked",
             "Review",
             "Done",
@@ -974,7 +978,7 @@ def test_status_moves_running_then_done(tmp_path):
 
     set_status(db, "t_abc", "running")
     run_sync(tmp_path, mcp, db)
-    assert mcp.section_name(ot_id) == "In Progress"
+    assert mcp.section_name(ot_id) == "Running"
     assert ot_id == load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
     assert "Working: default" in mcp.comments_for(ot_id)
 
@@ -1606,7 +1610,7 @@ def test_transient_error_keeps_pending_and_retries(tmp_path):
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
     assert entry["pending"] is False
     assert not entry.get("gone")
-    assert mcp.section_name(ot_id) == "In Progress"
+    assert mcp.section_name(ot_id) == "Running"
 
 
 def test_gone_entry_not_recreated_until_hermes_card_changes(tmp_path):
@@ -1650,7 +1654,7 @@ def test_gone_entry_not_recreated_until_hermes_card_changes(tmp_path):
         mcp.tool_calls("create_tasks")[-1]["client_request_id"]
         == "hermes-kanban-default-t_abc-r1"
     )
-    assert mcp.section_name(new_ot) == "In Progress"
+    assert mcp.section_name(new_ot) == "Running"
     assert "**agent_a**: Still working on it" in mcp.comments_for(new_ot)
 
 
@@ -1703,7 +1707,7 @@ def test_stale_section_cache_refreshes_and_retries_move(tmp_path):
     run_sync(tmp_path, mcp, db)
     ot_id = load_state(tmp_path)["tasks"]["default:t_abc"]["ot_id"]
     assert len(mcp.tool_calls("list_projects")) == 1
-    mcp.section_ids["In Progress"] = "new-in-progress-id"
+    mcp.section_ids["Running"] = "new-in-progress-id"
     set_status(db, "t_abc", "running")
     mcp.fail_tools["move_tasks"] = sync.McpError(
         "section not found", code="not_found", payload={"error": "not_found"}
@@ -1713,12 +1717,12 @@ def test_stale_section_cache_refreshes_and_retries_move(tmp_path):
     assert summary["moved"] == 1
     entry = load_state(tmp_path)["tasks"]["default:t_abc"]
     assert not entry.get("gone")
-    assert entry["section"] == "In Progress"
+    assert entry["section"] == "Running"
     assert entry["pending"] is False
     assert mcp.tasks[ot_id]["section_id"] == "new-in-progress-id"
-    assert mcp.section_name(ot_id) == "In Progress"
+    assert mcp.section_name(ot_id) == "Running"
     state = load_state(tmp_path)
-    assert state["project"]["sections"]["In Progress"] == "new-in-progress-id"
+    assert state["project"]["sections"]["Running"] == "new-in-progress-id"
     assert len(mcp.tool_calls("list_projects")) == 2
 
 
@@ -1970,11 +1974,11 @@ def test_batch_move_same_section_one_call(tmp_path):
     assert len(moves) == 1
     assert set(moves[0]["ids"]) == {ot1, ot2}
     assert moves[0]["project_id"] == PROJECT_ID
-    assert moves[0]["section_id"] == IN_PROGRESS_ID
+    assert moves[0]["section_id"] == RUNNING_ID
     assert summary["moved"] == 2
     state = load_state(tmp_path)
-    assert state["tasks"]["default:t1"]["section"] == "In Progress"
-    assert state["tasks"]["default:t2"]["section"] == "In Progress"
+    assert state["tasks"]["default:t1"]["section"] == "Running"
+    assert state["tasks"]["default:t2"]["section"] == "Running"
 
 
 def test_batch_move_per_item_error_keeps_only_that_card_pending(tmp_path):
@@ -1996,15 +2000,15 @@ def test_batch_move_per_item_error_keeps_only_that_card_pending(tmp_path):
     assert state["tasks"]["default:t1"]["pending"] is True
     assert state["tasks"]["default:t1"]["section"] == "Todo"
     assert state["tasks"]["default:t2"]["pending"] is False
-    assert state["tasks"]["default:t2"]["section"] == "In Progress"
+    assert state["tasks"]["default:t2"]["section"] == "Running"
     assert mcp.tasks[ot1]["section_id"] == TODO_ID
-    assert mcp.tasks[ot2]["section_id"] == IN_PROGRESS_ID
+    assert mcp.tasks[ot2]["section_id"] == RUNNING_ID
 
     mcp.fail_move_ids.clear()
     summary = run_sync(tmp_path, mcp, db)
     assert summary["moved"] == 1
     assert summary["pending"] == 0
-    assert load_state(tmp_path)["tasks"]["default:t1"]["section"] == "In Progress"
+    assert load_state(tmp_path)["tasks"]["default:t1"]["section"] == "Running"
 
 
 def test_batch_complete_on_done_one_call(tmp_path):
@@ -2274,7 +2278,7 @@ def test_section_cache_refresh_retries_only_once_when_section_still_bad(tmp_path
     mcp = FakeMcp()
     run_sync(tmp_path, mcp, db)
     assert len(mcp.tool_calls("list_projects")) == 1
-    mcp.section_ids["In Progress"] = "new-in-progress-id"
+    mcp.section_ids["Running"] = "new-in-progress-id"
     set_status(db, "t_abc", "running")
     orig_call_tool = mcp.call_tool
     move_attempts: list[list[str]] = []
@@ -3309,7 +3313,7 @@ def test_jsonrpc_envelope_auth_error_warns_once(tmp_path, monkeypatch):
 
 def test_version_and_client_identity_bumped(monkeypatch):
     yaml_text = (PLUGIN_DIR / "plugin.yaml").read_text("utf-8")
-    assert "version: 0.4.0" in yaml_text
+    assert "version: 0.4.1" in yaml_text
     captured = {}
 
     class FakeResponse:
@@ -3330,8 +3334,8 @@ def test_version_and_client_identity_bumped(monkeypatch):
     monkeypatch.setattr(sync.urllib.request, "urlopen", fake_urlopen)
     client = sync.McpClient("https://example.invalid/mcp", TOKEN)
     client._ensure_initialized()
-    assert captured["headers"]["user-agent"] == "hermes-opentodo-kanban-sync/0.4.0"
-    assert captured["body"]["params"]["clientInfo"]["version"] == "0.4.0"
+    assert captured["headers"]["user-agent"] == "hermes-opentodo-kanban-sync/0.4.1"
+    assert captured["body"]["params"]["clientInfo"]["version"] == "0.4.1"
 
 
 # --------------------------------------------------------------------------
@@ -4173,15 +4177,16 @@ def test_docs_and_config_keys_cover_all_hardening_settings():
 
 
 # --------------------------------------------------------------------------
-# v0.4.0 part 1: 7 configurable sections / status mapping / state migration
+# v0.4.0 part 1: configurable sections / status mapping / state migration
 
 
 def test_section_constants_and_mapping_matrix():
     assert sync.SECTION_KEYS == (
         "triage",
         "todo",
+        "scheduled",
         "ready",
-        "in_progress",
+        "running",
         "blocked",
         "review",
         "done",
@@ -4189,8 +4194,9 @@ def test_section_constants_and_mapping_matrix():
     assert sync.DEFAULT_SECTION_ORDER == [
         "Triage",
         "Todo",
+        "Scheduled",
         "Ready",
-        "In Progress",
+        "Running",
         "Blocked",
         "Review",
         "Done",
@@ -4199,8 +4205,8 @@ def test_section_constants_and_mapping_matrix():
         "triage": "triage",
         "todo": "todo",
         "ready": "ready",
-        "scheduled": "todo",
-        "running": "in_progress",
+        "scheduled": "scheduled",
+        "running": "running",
         "blocked": "blocked",
         "review": "review",
         "done": "done",
@@ -4208,11 +4214,18 @@ def test_section_constants_and_mapping_matrix():
     }
     assert not hasattr(sync, "STATUS_TO_COLUMN")
     assert not hasattr(sync, "COLUMN_SECTION_KEY")
+    assert sync._SECTION_RENAMES == {
+        "To do": "Todo",
+        "In progress": "In Progress",
+        "In Progress": "Running",
+        "Done": "Done",
+    }
     expected_sections = {
         "section_triage": "Triage",
         "section_todo": "Todo",
+        "section_scheduled": "Scheduled",
         "section_ready": "Ready",
-        "section_in_progress": "In Progress",
+        "section_running": "Running",
         "section_blocked": "Blocked",
         "section_review": "Review",
         "section_done": "Done",
@@ -4233,19 +4246,21 @@ def test_section_constants_and_mapping_matrix():
     assert sync.DEFAULTS_FALLBACK["section_order"] == sync.DEFAULT_SECTION_ORDER
 
 
-def test_plugin_yaml_declares_seven_sections_and_order():
+def test_plugin_yaml_declares_eight_sections_and_order():
     import re
 
     yaml_text = (PLUGIN_DIR / "plugin.yaml").read_text("utf-8")
     expected_sections = {
         "section_triage": "Triage",
         "section_todo": "Todo",
+        "section_scheduled": "Scheduled",
         "section_ready": "Ready",
-        "section_in_progress": "In Progress",
+        "section_running": "Running",
         "section_blocked": "Blocked",
         "section_review": "Review",
         "section_done": "Done",
     }
+    positions = []
     for key, value in expected_sections.items():
         block = re.search(rf"(?ms)^  {re.escape(key)}:\n(.*?)(?=^  \w|\Z)", yaml_text)
         assert block, key
@@ -4253,6 +4268,8 @@ def test_plugin_yaml_declares_seven_sections_and_order():
             rf'(?m)^    default:\s*"{re.escape(value)}"\s*$', block.group(1)
         ), key
         assert re.search(r"(?m)^    type:\s*str\s*$", block.group(1)), key
+        positions.append(block.start())
+    assert positions == sorted(positions)
     block = re.search(r"(?ms)^  section_order:\n(.*?)(?=^  \w|\Z)", yaml_text)
     assert block
     assert re.search(r"(?m)^    type:\s*list\s*$", block.group(1))
@@ -4273,8 +4290,9 @@ def test_section_name_config_and_ordered_section_names(tmp_path):
     assert [engine._section_name(key) for key in sync.SECTION_KEYS] == [
         "Triage",
         "Todo",
+        "Scheduled",
         "Ready",
-        "In Progress",
+        "Running",
         "Blocked",
         "Review",
         "Done",
@@ -4289,8 +4307,9 @@ def test_section_name_config_and_ordered_section_names(tmp_path):
             "Done",
             "Todo",
             "Triage",
+            "Scheduled",
             "Ready",
-            "In Progress",
+            "Running",
             "Blocked",
             "Review",
         ],
@@ -4308,8 +4327,9 @@ def test_section_name_config_and_ordered_section_names(tmp_path):
         "Shipped",
         "Next",
         "Triage",
+        "Scheduled",
         "Ready",
-        "In Progress",
+        "Running",
         "Blocked",
         "Review",
     ]
@@ -4336,8 +4356,9 @@ def test_section_name_config_and_ordered_section_names(tmp_path):
             "Done",
             "Todo",
             "Triage",
+            "Scheduled",
             "Ready",
-            "In Progress",
+            "Running",
             "Blocked",
             "Review",
             "Custom",
@@ -4354,8 +4375,9 @@ def test_section_name_config_and_ordered_section_names(tmp_path):
         "Done",
         "Backlog",
         "Triage",
+        "Scheduled",
         "Ready",
-        "In Progress",
+        "Running",
         "Blocked",
         "Review",
         "Custom",
@@ -4405,7 +4427,7 @@ def test_state_migration_v040_sections_once(tmp_path):
             "workspace_id": "ws-1",
             "sections": {
                 "To do": TODO_ID,
-                "In progress": IN_PROGRESS_ID,
+                "In progress": RUNNING_ID,
                 "Done": DONE_ID,
             },
             "resolved_at": now,
@@ -4463,7 +4485,7 @@ def test_state_migration_v040_sections_once(tmp_path):
     state = load_state(tmp_path)
     assert state["meta"]["migrations"]["v040_sections"] is True
     assert state["tasks"]["default:t1"]["section"] == "Todo"
-    assert state["tasks"]["default:t2"]["section"] == "In Progress"
+    assert state["tasks"]["default:t2"]["section"] == "Running"
     assert state["tasks"]["default:t3"]["section"] == "Done"
     assert state["tasks"]["default:t4"]["section"] == "Done"
     assert set(state["project"]["sections"]) == set(sync.DEFAULT_SECTION_ORDER)
@@ -4503,6 +4525,182 @@ def test_state_migration_v040_sections_once(tmp_path):
     assert legacy["tasks"]["default:t2"]["section"] == "In Progress"
     assert legacy["tasks"]["default:t4"]["section"] == "Done"
     assert engine._migrate_v040_sections(legacy) is False
+
+
+def test_migrate_v041_sections_direct_and_one_shot(tmp_path):
+    db = make_db(tmp_path)
+    engine = sync.SyncEngine(
+        make_cfg(tmp_path),
+        client=FakeMcp(),
+        db_path=db,
+        state_path=tmp_path / "state.json",
+        token=TOKEN,
+    )
+    state = {
+        "project": {
+            "sections": {"In Progress": RUNNING_ID, "Done": DONE_ID},
+            "resolved_at": 123,
+        },
+        "tasks": {
+            "default:t1": {"section": "In Progress"},
+            "default:t2": {"section": "Done"},
+            "default:t3": "not-a-dict",
+        },
+        "meta": {},
+    }
+    assert engine._migrate_v041_sections(state) is True
+    assert "sections" not in state["project"]
+    assert state["project"]["resolved_at"] == 0
+    assert state["tasks"]["default:t1"]["section"] == "Running"
+    assert state["tasks"]["default:t2"]["section"] == "Done"
+    assert state["tasks"]["default:t3"] == "not-a-dict"
+    assert state["meta"]["migrations"]["v041_sections"] is True
+    # one-shot: a second call is a no-op even if a legacy section reappears
+    state["tasks"]["default:t1"]["section"] = "In Progress"
+    assert engine._migrate_v041_sections(state) is False
+    assert state["tasks"]["default:t1"]["section"] == "In Progress"
+
+
+def test_migrate_v041_sections_custom_running_name(tmp_path):
+    db = make_db(tmp_path)
+    engine = sync.SyncEngine(
+        make_cfg(tmp_path, section_running="Active"),
+        client=FakeMcp(),
+        db_path=db,
+        state_path=tmp_path / "state.json",
+        token=TOKEN,
+    )
+    state = {
+        "project": {
+            "sections": {"In Progress": RUNNING_ID, "Running": RUNNING_ID},
+            "resolved_at": 123,
+        },
+        "tasks": {
+            "default:t1": {"section": "In Progress"},
+            "default:t2": {"section": "Running"},
+            "default:t3": {"section": "Todo"},
+        },
+        "meta": {"migrations": {"v040_sections": True}},
+    }
+    assert engine._migrate_v041_sections(state) is True
+    assert "sections" not in state["project"]
+    assert state["project"]["resolved_at"] == 0
+    assert state["tasks"]["default:t1"]["section"] == "Active"
+    assert state["tasks"]["default:t2"]["section"] == "Active"
+    assert state["tasks"]["default:t3"]["section"] == "Todo"
+    assert state["meta"]["migrations"]["v041_sections"] is True
+    state["tasks"]["default:t1"]["section"] = "Running"
+    assert engine._migrate_v041_sections(state) is False
+    assert state["tasks"]["default:t1"]["section"] == "Running"
+
+
+def test_state_migration_v041_from_v040_state_full_tick(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t1", "T1", status="running")
+    now = int(time.time())
+    old_state = {
+        "version": 1,
+        "project": {
+            "id": PROJECT_ID,
+            "name": "Kanban",
+            "workspace": "MyWorkspace",
+            "workspace_id": "ws-1",
+            "sections": {
+                "Triage": TRIAGE_ID,
+                "Todo": TODO_ID,
+                "Ready": READY_ID,
+                "In Progress": RUNNING_ID,
+                "Blocked": BLOCKED_ID,
+                "Review": REVIEW_ID,
+                "Done": DONE_ID,
+            },
+            "resolved_at": now,
+        },
+        "tasks": {
+            "default:t1": {
+                "ot_id": "ot-1",
+                "status": "running",
+                "last_status": "running",
+                "section": "In Progress",
+                "seen": [],
+                "last_comment_id": 0,
+                "pending": False,
+                "synced_at": now,
+            },
+        },
+        "meta": {
+            "warned": {},
+            "bootstrap": {"done": True, "at": 1, "cards": 1},
+            "migrations": {"v040_sections": True},
+        },
+    }
+    (tmp_path / "state.json").write_text(json.dumps(old_state), "utf-8")
+    mcp = FakeMcp()
+    run_sync(tmp_path, mcp, db)
+    state = load_state(tmp_path)
+    assert state["meta"]["migrations"]["v040_sections"] is True
+    assert state["meta"]["migrations"]["v041_sections"] is True
+    assert state["tasks"]["default:t1"]["section"] == "Running"
+    assert set(state["project"]["sections"]) == set(sync.DEFAULT_SECTION_ORDER)
+    assert state["project"]["sections"] == DEFAULT_SECTION_IDS
+    assert state["project"]["resolved_at"] > 0
+    assert len(mcp.tool_calls("list_projects")) == 1
+
+
+def test_state_store_load_normalizes_legacy_in_progress_section(tmp_path):
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "project": {},
+                "tasks": {
+                    "default:t1": {"section": "In Progress"},
+                    "default:t2": {"section": "Done"},
+                    "default:t3": "not-a-dict",
+                },
+                "meta": {},
+            }
+        ),
+        "utf-8",
+    )
+    raw = sync.StateStore(state_path).load()
+    assert raw["tasks"]["default:t1"]["section"] == "Running"
+    assert raw["tasks"]["default:t2"]["section"] == "Done"
+    assert raw["tasks"]["default:t3"] == "not-a-dict"
+
+
+def test_scheduled_and_running_cards_sync_to_distinct_sections(tmp_path):
+    db = make_db(tmp_path)
+    add_task(db, "t_sched", "Sched", status="scheduled")
+    add_task(db, "t_run", "Run", status="running")
+    mcp = FakeMcp()
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["created"] == 2
+    assert summary["errors"] == []
+    state = load_state(tmp_path)
+    sched = state["tasks"]["default:t_sched"]
+    run = state["tasks"]["default:t_run"]
+    assert sched["section"] == "Scheduled"
+    assert run["section"] == "Running"
+    assert mcp.section_name(sched["ot_id"]) == "Scheduled"
+    assert mcp.tasks[sched["ot_id"]]["section_id"] == SCHEDULED_ID
+    assert mcp.section_name(run["ot_id"]) == "Running"
+    assert mcp.tasks[run["ot_id"]]["section_id"] == RUNNING_ID
+
+    # moving an existing todo card to scheduled targets the Scheduled section
+    add_task(db, "t_move", "Move", status="todo")
+    run_sync(tmp_path, mcp, db)
+    ot_move = load_state(tmp_path)["tasks"]["default:t_move"]["ot_id"]
+    assert mcp.section_name(ot_move) == "Todo"
+    set_status(db, "t_move", "scheduled")
+    summary2 = run_sync(tmp_path, mcp, db)
+    assert summary2["moved"] == 1
+    moves = [c for c in mcp.tool_calls("move_tasks") if ot_move in c["ids"]]
+    assert len(moves) == 1
+    assert moves[0]["section_id"] == SCHEDULED_ID
+    assert load_state(tmp_path)["tasks"]["default:t_move"]["section"] == "Scheduled"
+    assert mcp.section_name(ot_move) == "Scheduled"
 
 
 # --------------------------------------------------------------------------
@@ -4604,10 +4802,11 @@ def test_missing_sections_with_create_sections_creates_ordered_missing_only(
     assert calls[0]["project_id"] == PROJECT_ID
     assert calls[0]["items"] == [
         {"name": "Todo", "position": 1},
-        {"name": "Ready", "position": 2},
-        {"name": "In Progress", "position": 3},
-        {"name": "Review", "position": 5},
-        {"name": "Done", "position": 6},
+        {"name": "Scheduled", "position": 2},
+        {"name": "Ready", "position": 3},
+        {"name": "Running", "position": 4},
+        {"name": "Review", "position": 6},
+        {"name": "Done", "position": 7},
     ]
     state = load_state(tmp_path)
     assert set(state["project"]["sections"]) == set(sync.DEFAULT_SECTION_ORDER)
@@ -4618,10 +4817,10 @@ def test_missing_sections_with_create_sections_creates_ordered_missing_only(
     assert len(mcp.tool_calls("list_projects")) == 2
     assert mcp.tool_list_calls == 1
     entry = state["tasks"]["default:t_run"]
-    assert entry["section"] == "In Progress"
+    assert entry["section"] == "Running"
     ot_id = entry["ot_id"]
-    assert mcp.section_name(ot_id) == "In Progress"
-    assert mcp.tasks[ot_id]["section_id"] == IN_PROGRESS_ID
+    assert mcp.section_name(ot_id) == "Running"
+    assert mcp.tasks[ot_id]["section_id"] == RUNNING_ID
     assert "is missing sections" not in (tmp_path / "sync.log").read_text("utf-8")
 
 
@@ -4643,8 +4842,9 @@ def test_create_sections_respects_custom_names_and_section_order(tmp_path):
                 "Done",
                 "Todo",
                 "Triage",
+                "Scheduled",
                 "Ready",
-                "In Progress",
+                "Running",
                 "Blocked",
                 "Review",
             ],
@@ -4654,8 +4854,9 @@ def test_create_sections_respects_custom_names_and_section_order(tmp_path):
         "Shipped",
         "Next",
         "Triage",
+        "Scheduled",
         "Ready",
-        "In Progress",
+        "Running",
         "Blocked",
         "Review",
     ]
@@ -4995,8 +5196,8 @@ BOOTSTRAP_SECTION_BY_STATUS = {
     "triage": "Triage",
     "todo": "Todo",
     "ready": "Ready",
-    "scheduled": "Todo",
-    "running": "In Progress",
+    "scheduled": "Scheduled",
+    "running": "Running",
     "blocked": "Blocked",
     "review": "Review",
     "done": "Done",
@@ -5135,8 +5336,8 @@ def test_bootstrap_full_tick_mixed_board_and_rerun_is_noop(tmp_path):
         assert mcp.tasks[ot_id]["completed"] is True
     assert state["meta"]["bootstrap"]["done"] is True
     assert state["meta"]["bootstrap"]["cards"] == 9
-    assert state["tasks"]["default:c_scheduled"]["section"] == "Todo"
-    assert state["tasks"]["default:c_running"]["section"] == "In Progress"
+    assert state["tasks"]["default:c_scheduled"]["section"] == "Scheduled"
+    assert state["tasks"]["default:c_running"]["section"] == "Running"
     assert state["tasks"]["default:c_review"]["section"] == "Review"
     assert state["tasks"]["default:c_archived"]["section"] == "Done"
     # The only comment in the tick is the forward-pass blocked digest, after writes.
@@ -5911,9 +6112,9 @@ def test_bootstrap_per_item_failure_does_not_stall_other_cards(tmp_path):
     assert summary2["pending"] == 0
     state2 = load_state(tmp_path)
     assert not (state2["meta"].get("bootstrap") or {}).get("done")
-    assert state2["tasks"]["default:t2"]["section"] == "In Progress"
+    assert state2["tasks"]["default:t2"]["section"] == "Running"
     assert state2["tasks"]["default:t2"]["last_status"] == "running"
-    assert mcp.section_name(t2_ot) == "In Progress"
+    assert mcp.section_name(t2_ot) == "Running"
     assert len(mcp.tasks) == 1
     assert len(mcp.tool_calls("create_tasks")) == 1
 
@@ -7004,7 +7205,7 @@ def test_ot_untick_reopen_deferred_while_card_running(tmp_path, monkeypatch):
     db, mcp, api, completer, ot_id = seed_reverse_completed(tmp_path, monkeypatch)
     reopen_calls = install_reopen_plugin(monkeypatch, db)
     set_status(db, "t_abc", "running")
-    mcp.tasks[ot_id]["section_id"] = IN_PROGRESS_ID
+    mcp.tasks[ot_id]["section_id"] = RUNNING_ID
     mcp.tasks[ot_id]["completed"] = False
     # keep the forward pass off the card so reverse_pass sees the rev_done entry
     state = load_state(tmp_path)
@@ -7080,6 +7281,29 @@ def test_ot_section_move_is_noop_and_forward_moves_back(tmp_path, monkeypatch):
     summary2 = run_sync(tmp_path, mcp, db)
     assert summary2["section_noop"] == 0
     assert (tmp_path / "sync.log").read_text("utf-8").count(line) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "ot_section"),
+    [
+        ("ready", "Triage"),
+        ("ready", "Todo"),
+        ("ready", "Scheduled"),
+        ("ready", "Running"),
+        ("ready", "Blocked"),
+        ("ready", "Review"),
+        ("todo", "Ready"),
+    ],
+)
+def test_ot_section_noop_covers_all_open_sections(
+    tmp_path, monkeypatch, status, ot_section
+):
+    db, mcp, api, ot_id = seed_mapped_card(tmp_path, monkeypatch, status=status)
+    mcp.tasks[ot_id]["section_id"] = DEFAULT_SECTION_IDS[ot_section]
+    summary = run_sync(tmp_path, mcp, db)
+    assert summary["section_noop"] == 1
+    log = (tmp_path / "sync.log").read_text("utf-8")
+    assert f"section_noop: default:t_abc moved to {ot_section} in OpenTodo;" in log
 
 
 # ---- transient MCP errors during the OT -> Hermes pass

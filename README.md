@@ -31,7 +31,7 @@ OpenTodo task  --(reverse sync)-->  Hermes kanban card
 |---|---|---|
 | New item | Create task in the card's mapped section. | Create `ready` card for an assigned open task (`idempotency_key opentodo:<ot_id>`); unassigned tasks wait. |
 | Content | `update_tasks` sends only changed title / description / priority / assignee. | Three-way merge: OpenTodo-only edits apply via `edit_task` / `reassign_task`; Hermes-only edits are left to the forward pass; if both changed a field, Hermes wins. |
-| Sides | Status maps 1:1 to the seven sections; missing sections are non-fatal. | Done → complete card; Done → open untick reopens reverse-completed cards; moves among open sections are a no-op. |
+| Sides | Status maps 1:1 to the eight sections; missing sections are non-fatal. | Done → complete card; Done → open untick reopens reverse-completed cards; moves among open sections are a no-op. |
 | Comments | Mirrored with deterministic UUID; Hermes comments authored `opentodo` or starting `[OpenTodo]` are skipped. | Comments on mapped open tasks posted with author `opentodo`, body `[OpenTodo] <author>: <body>`. |
 | Completion | Done card moves to Done + comment; `complete_on_done` completes the task; bootstrap completes done/archived tasks. | Completed task completes the card; unticking a reverse-completed task reopens it; Hermes-side completions are never reopened. |
 | Deleted task | Marked `gone`, never retried. | — |
@@ -70,13 +70,17 @@ OpenTodo task  --(reverse sync)-->  Hermes kanban card
    mapped from the Hermes profile via `assignee_map` (no mapping ships in the
    defaults — e.g. `{"default": "MyAgent", "agent_a": "AgentA"}`; unmapped
    profiles stay unassigned with a one-time comment).
-5. **Sections** — seven configurable sections (`section_triage`,
-   `section_todo`, `section_ready`, `section_in_progress`, `section_blocked`,
-   `section_review`, `section_done`) ordered by `section_order` (default
-   `Triage, Todo, Ready, In Progress, Blocked, Review, Done`). Status → section
-   is 1:1: `triage→Triage`, `todo→Todo`, `ready→Ready`, `scheduled→Todo`,
-   `running→In Progress`, `blocked→Blocked`, `review→Review`, `done→Done`,
-   `archived→Done`. The resolved project/section cache is reused for
+5. **Sections** — eight configurable sections (`section_triage`,
+   `section_todo`, `section_scheduled`, `section_ready`, `section_running`,
+   `section_blocked`, `section_review`, `section_done`) ordered by
+   `section_order` (default `Triage, Todo, Scheduled, Ready, Running, Blocked,
+   Review, Done`). Status → section is 1:1: `triage→Triage`, `todo→Todo`,
+   `scheduled→Scheduled`, `ready→Ready`, `running→Running`, `blocked→Blocked`,
+   `review→Review`, `done→Done`, `archived→Done`. Legacy section names are
+   renamed (`To do→Todo`, `In progress→In Progress`, `In Progress→Running`) and
+   a one-time migration (`meta.migrations.v041_sections`) renames stored
+   `In Progress` entries and clears the cached sections so all eight sections
+   re-resolve. The resolved project/section cache is reused for
    `project_cache_ttl_seconds` (default 900 s) and refreshed early on
    stale-scope errors.
 6. **Content edits** — `update_tasks` sends only the fields that changed since
@@ -166,10 +170,10 @@ Reverse mapping is the inverse: `1→3`, `2→2`, `3→1`, `4→0`.
   task) is what triggers reverse completion; moving the task into the Done
   section alone does not complete the Hermes card. Moving a Done task's
   completed flag back to open (untick) is the reopen case above. Moves among
-  open sections (Triage, Todo, Ready, In Progress, Blocked, Review), and moves
-  into or out of the Done section that do not change the completed flag, are a
-  documented no-op: Hermes stays authoritative, the plugin never fakes
-  `running`, the no-op is logged once per entry, counted in
+  open sections (Triage, Todo, Scheduled, Ready, Running, Blocked, Review),
+  and moves into or out of the Done section that do not change the completed
+  flag, are a documented no-op: Hermes stays authoritative, the plugin never
+  fakes `running`, the no-op is logged once per entry, counted in
   `summary["section_noop"]`, and the forward pass moves the task back.
 - **Backfill** — one-time migration (`meta.migrations.v040_ot_backfill`)
   creates Hermes cards for completed OpenTodo tasks that have an assigned agent
@@ -295,9 +299,9 @@ All keys (the full schema in `plugin.yaml` and `config.defaults.json`):
   `MCP_OPENTODO_API_KEY`, read from the process env or `~/.hermes/.env`),
   `workspace`, `project_name`, `project_id` (optional), `board`, `state_file`,
   `log_file`.
-- Sections: `section_triage`, `section_todo`, `section_ready`,
-  `section_in_progress`, `section_blocked`, `section_review`, `section_done`,
-  `section_order`.
+- Sections: `section_triage`, `section_todo`, `section_scheduled`,
+  `section_ready`, `section_running`, `section_blocked`, `section_review`,
+  `section_done`, `section_order`.
 - Mapping / behavior: `assignee_map`, `budget_seconds`, `request_timeout`,
   `hook_budget_seconds`, `max_tasks_per_tick`, `complete_on_done`,
   `reverse_sync`.
@@ -325,7 +329,7 @@ cd <plugin-dir> && uv run --with pytest pytest -q
 ```
 
 Fake MCP transport + temp SQLite board + stub completion hook; covers forward
-create, idempotent re-sync, status/section moves across the seven sections,
+create, idempotent re-sync, status/section moves across the eight sections,
 missing-section handling, bootstrap backfill, content edits and priority
 mapping, comment dedupe, blocked once per reason, missing token, MCP error →
 pending retry, auth 401 no-op, unmapped profile, archived handling, secret
@@ -333,7 +337,8 @@ redaction, deleted OpenTodo task → `gone` once / pending cleared / no repeat
 call / no blind recreate, transient error classification, reverse sync
 (OpenTodo-side completion completes the Hermes card once, running card deferred
 then completed after release, already-done no-op, refusal retry,
-`reverse_sync: false` opt-out, state persistence/idempotency), and the 0.4.0
+`reverse_sync: false` opt-out, state persistence/idempotency), the 0.4.0
 two-way cases (OpenTodo create/edit/assign/comments, three-way merge and
 Hermes-wins conflicts, untick reopen, open-section no-op, one-time completed
-backfill).
+backfill), and 0.4.1 eight-section parity (Scheduled/Running mapping, legacy
+section rename, `v041_sections` state migration).
